@@ -102,3 +102,11 @@ window.previewLegacyRecord = async () => {
   await write(await item.getDirectoryHandle('pages', { create: true }), 'page-1.html', original);
   await write(item, 'entry.json', JSON.stringify(record));
 };
+
+window.previewReadCounts = () => ({ ...directory.state.reads });
+window.previewResetReads = () => { directory.state.reads = {}; };
+window.previewRemoveBody = async title => {
+  const record = JSON.parse((await directory.getFileHandle('tavern-vault.json')).value).entries.find(entry => entry.title === title);
+  const folder = await (await directory.getDirectoryHandle('items')).getDirectoryHandle(record.content.folder);
+  await folder.removeEntry(record.content.originalFile);
+};

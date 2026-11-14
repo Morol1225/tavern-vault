@@ -4,7 +4,7 @@ export class MemoryDirectory {
   constructor(name = '界面演示收藏夹', root = null, path = '') {
     this.kind = 'directory'; this.name = name; this.children = new Map();
     this.root = root || this; this.path = path;
-    if (!root) this.state = { permission: 'granted', fail: '', writes: 0 };
+    if (!root) this.state = { permission: 'granted', fail: '', writes: 0, reads: {} };
   }
   async queryPermission() { return this.root.state.permission; }
   async requestPermission() { return this.root.state.permission; }
@@ -47,7 +47,11 @@ class MemoryFile {
   constructor(name, root, path) { this.kind = 'file'; this.name = name; this.root = root; this.path = path; this.value = ''; }
   async getFile() {
     if (this.root.state.permission !== 'granted') throw fsError('NotAllowedError');
-    return { text: async () => this.value };
+    return { text: async () => {
+      this.root.state.reads[this.path] = (this.root.state.reads[this.path] || 0) + 1;
+      if (this.root.state.readDelay) await new Promise(resolve => setTimeout(resolve, this.root.state.readDelay));
+      return this.value;
+    } };
   }
   async createWritable() {
     if (this.root.state.permission !== 'granted') throw fsError('NotAllowedError');

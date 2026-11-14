@@ -1,27 +1,27 @@
 {
-  "date": "2026-10-24T05:35:18.700Z",
+  "date": "2026-11-14T05:38:41.790Z",
   "kind": "synthetic-browser",
-  "productVersion": "0.6.0",
+  "productVersion": "0.7.0",
   "browser": "151.0.7922.34",
   "realSillyTavern": false,
   "fileSystem": "in-memory FileSystemDirectoryHandle adapter",
   "build": {
-    "version": "0.6.0",
+    "version": "0.7.0",
     "deliveryMode": "extension",
     "kind": "sillytavern-ui-extension",
     "sources": {
-      "src/core.js": "b0ad22ca6866af997bc33386ff3a90535394dd9f3e053aa3acaab321ec848831",
-      "src/storage.js": "4e0d0b7191fc881930a78ee8d0f92aac0d9803f344dc1c1b5229054b54d8041d",
+      "src/core.js": "19f9695f464e236e519cc1181e95b3f1fc7fe378d7d38e268b3d501bcff59293",
+      "src/storage.js": "350c15854728d74926cd8ab435d4764bd378f402861844abf2de4106352eeff5",
       "src/capture.js": "97287c03e57d29f76e4e2a4c2b007b6e0ff5411678339617b5e3cbbf9167aebc",
       "src/selection.js": "e088b909b5c6a91f66969cbc972ab1ac6599ffef352f1dec68129d13951a1299",
       "src/host.js": "f2d74dc1752968210fd83a548f1d0b2950621412757a30465271e9172db29e71",
-      "src/ui.js": "e6faa51cdd9d2543abeb10e1bdf8b67fad371e3a5762a02076ed48dc63288482",
+      "src/ui.js": "14090d3f1e14a6c3af7e7e7f203cda014e79cbb65631e0e973b353ac07c9058f",
       "src/entry.js": "14699ec46e49cd2bd34c7660156da1890226edab5c0b9d386127ed3395186801",
-      "src/ui.css": "37c907f7a93c84c2baac3b42075aabc0745bd072a50410416828966113eccfd7"
+      "src/ui.css": "2db7f3b0c07f6ccc619a95b1cd79d99b3fc73ba5eeea7b758d6d877309ad2e45"
     },
     "artifacts": {
-      "index.js": "5fa1b7495eaa270f31ca9abeb3c12b57b59a205b1363214f7f644900498f8d27",
-      "manifest.json": "4d17ee3cf642bba4b5a6fe636fe9bc1bbb40610ab1ae341d16128633c24bc28c"
+      "index.js": "e08ca99215b02c51355c61f12140cee048c9ba8ba9e75c7c7acf5e9155e07f8a",
+      "manifest.json": "862f81b152af431e855242a97beb6659b13251c7ea8b3958a930b83b5c7bce5d"
     }
   },
   "results": [
@@ -70,11 +70,19 @@
       "result": "passed"
     },
     {
+      "name": "恢复列表、切分类和普通搜索不读 TXT；点开一条只读一次，切视图复用当前正文，关闭后释放",
+      "result": "passed"
+    },
+    {
+      "name": "只有点击全文搜索才逐条读取正文，不自动打开匹配项；停止搜索后不再继续扫描",
+      "result": "passed"
+    },
+    {
       "name": "按楼层编号收藏和多 HTML 页面切换",
       "result": "passed"
     },
     {
-      "name": "关闭重开后重新装载页面，不停留在空白阅读区",
+      "name": "关闭重开先显示列表，点开后才重新读取，多 HTML 页切换正常",
       "result": "passed"
     },
     {
@@ -111,6 +119,10 @@
     },
     {
       "name": "旧库整理取消不改文件，确认后变为 items/分类名/标题.txt，清理旧目录并保留源码页面交互",
+      "result": "passed"
+    },
+    {
+      "name": "缺失正文到打开时才提示，不能把空白作为正文编辑；确认后可清除缺失记录",
       "result": "passed"
     },
     {
@@ -208,6 +220,7 @@
     }
   },
   "nativeFs": {
+    "lazyIndexOnly": true,
     "categoryFolderRoundTrip": true,
     "categoryMoveRoundTrip": true,
     "deleteRoundTrip": true,
@@ -224,15 +237,22 @@
     "nativeIndexedDbHandleRoundTrip": true,
     "userChosenExternalFolder": false
   },
+  "lazyLoading": {
+    "listBodyReads": 0,
+    "metadataSearchBodyReads": 0,
+    "firstOpenBodyReads": 1,
+    "explicitFullTextReads": 3,
+    "cancelledSearchReads": 1
+  },
   "screenshots": {
-    "collector-desktop.png": "996ebb271c6909990843080cafcbd48acd5dc2fc6f749699c82bdda8ee16611d",
+    "collector-desktop.png": "e921c0f40094ca4688de99cc2cd76e6e158f483f3e5f6ec6821a8fde877fdc16",
     "editor-320.png": "bbfa7dee15d5c45df9dd046e3f715ba4b88cfe93020b07ba685bd7db52451aae",
-    "editor-desktop.png": "54abfae0ff37370258893a4d73cc575b3aa1b5b1d4632a65bf1eec18d2617a7b",
-    "library-320.png": "c51719cf9ab6c2707821378c83f69a58bcc86dc1b9f504fbceadc35b98910ffb",
-    "library-390.png": "e11673169ee6cd5536d6540337a088cd64329420819d1dc82ccec3baf273506b",
-    "library-desktop.png": "2be9b6e5dc59681a678ef277a09029cdecb938532d92ffca8ceb7d6fc2c2cf65",
+    "editor-desktop.png": "f314deb30588c917ff1ced2f14a868051eea617cb53b428a4b300e32a0edbd78",
+    "library-320.png": "e557b301cab13beb9cef504211d4536cfaff404a777af39c11f2cf8a3e53e1e8",
+    "library-390.png": "250ab7d90f505e9ae53cc33f73a4a39e820eacc8f9465a75f5436f5efba5606f",
+    "library-desktop.png": "67514c7f6b519ffb98d5fd951222447162ea22a418b845aa97fd2749d68a3992",
     "library-expanded-320.png": "d7ef70e0bc9a99a8c30a5b981ba4c07cf0d56aceebabe9ab81b8376b148dc993",
-    "library-expanded.png": "109868a0d4e65de85bccf99b3f7406283beb389dcde17cadd5b16375d437b031",
+    "library-expanded.png": "31933cb73ad06fb4eadef47d7d0791f8e989a47df6e543de533251856f319433",
     "settings-entry.png": "5631ae261c883e9e4747c6dba6d7ddfc176a57d22a73aace7ff74b812af1a67b"
   }
 }

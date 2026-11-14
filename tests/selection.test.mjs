@@ -79,7 +79,7 @@ test('文件夹中的原文、页面、快照和记录均只写入筛选结果�
   const reopened = new VaultStorage({});
   await reopened.attach(directory, false);
   assert.equal(reopened.entries[0].id, saved.entry.id);
-  assert.equal(reopened.entries[0].original, '<div>保留</div>');
+  assert.equal((await reopened.openEntry(reopened.entries[0].id)).original, '<div>保留</div>');
   assert.deepEqual(Object.keys(reopened.entries[0].source).sort(), ['characterName', 'chatId', 'messageId']);
   const marker = await directory.getFileHandle('tavern-vault.json');
   const invalid = JSON.parse(marker.value);

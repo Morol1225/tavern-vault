@@ -23,6 +23,8 @@ const url = await new Promise((resolve, reject) => {
   server.on('error', reject);
   server.on('exit', code => { if (code) reject(new Error(`Preview exited: ${code}`)); });
 });
+const bodyReads = reads => Object.entries(reads).filter(([name]) => name.endsWith('.txt')).reduce((total, [, count]) => total + count, 0);
+const lazyLoading = {};
 const passed = name => { results.push({ name, result: 'passed' }); console.log(`PASS ${name}`); };
 try {
   browser = await chromium.launch({ headless: true });
@@ -161,6 +163,7 @@ try {
   passed('跨聊天收藏、复用旧分类、按来源搜索和无结果状态');
 
   await page.getByRole('button', { name: '关闭储藏库', exact: true }).click();
+  await page.evaluate(() => window.previewResetReads());
   await page.getByRole('button', { name: '重载扩展', exact: true }).click();
   await page.getByRole('button', { name: '打开储藏库', exact: true }).waitFor();
   await page.getByRole('button', { name: '打开储藏库', exact: true }).click();
@@ -169,6 +172,50 @@ try {
   assert.equal(await page.locator('#chat [data-tv-owned="floor"]').count(), 2);
   assert.equal(await page.locator('#tavern-vault-root .item').count(), 3);
   passed('扩展重载后恢复同一模拟库，入口和楼层按钮无重复');
+  lazyLoading.listBodyReads = bodyReads(await page.evaluate(() => window.previewReadCounts()));
+  assert.equal(lazyLoading.listBodyReads, 0);
+  assert.equal(await page.locator('#tavern-vault-root .content iframe').count(), 0);
+  await page.locator('#tavern-vault-root [data-category]').filter({ hasText: 'HTML 页面' }).click();
+  await page.getByRole('searchbox', { name: '搜索收藏' }).fill('给晚归的旅人');
+  assert.equal(await page.locator('#tavern-vault-root .item').count(), 1);
+  lazyLoading.metadataSearchBodyReads = bodyReads(await page.evaluate(() => window.previewReadCounts()));
+  assert.equal(lazyLoading.metadataSearchBodyReads, 0);
+  await page.locator('#tavern-vault-root .item').filter({ hasText: '给晚归的旅人' }).click();
+  await page.frameLocator('#tavern-vault-root .content iframe').getByRole('button', { name: '点亮一盏灯', exact: true }).waitFor();
+  lazyLoading.firstOpenBodyReads = bodyReads(await page.evaluate(() => window.previewReadCounts()));
+  assert.equal(lazyLoading.firstOpenBodyReads, 1);
+  await page.getByRole('tab', { name: '原文', exact: true }).click();
+  await page.locator('#tavern-vault-root .content pre').waitFor();
+  assert.equal(bodyReads(await page.evaluate(() => window.previewReadCounts())), 1);
+  await page.getByRole('button', { name: '关闭储藏库', exact: true }).click();
+  await page.getByRole('button', { name: '打开储藏库', exact: true }).click();
+  assert.equal(await page.locator('#tavern-vault-root .content pre').count(), 0);
+  assert.equal(bodyReads(await page.evaluate(() => window.previewReadCounts())), 1);
+  passed('恢复列表、切分类和普通搜索不读 TXT；点开一条只读一次，切视图复用当前正文，关闭后释放');
+
+  await page.locator('#tavern-vault-root [data-category="*"]').click();
+  await page.getByRole('searchbox', { name: '搜索收藏' }).fill('街角的小咖啡馆');
+  assert.equal(await page.locator('#tavern-vault-root .item').count(), 0);
+  const beforeFullText = bodyReads(await page.evaluate(() => window.previewReadCounts()));
+  await page.getByRole('button', { name: '全文搜索', exact: true }).click();
+  await page.getByText('全文搜索：找到 1 条', { exact: true }).waitFor();
+  assert.equal(await page.locator('#tavern-vault-root .item').count(), 1);
+  lazyLoading.explicitFullTextReads = bodyReads(await page.evaluate(() => window.previewReadCounts())) - beforeFullText;
+  assert.equal(lazyLoading.explicitFullTextReads, 3);
+  assert.equal(await page.locator('#tavern-vault-root .content iframe').count(), 0);
+  const beforeCancel = bodyReads(await page.evaluate(() => window.previewReadCounts()));
+  await page.getByRole('searchbox', { name: '搜索收藏' }).fill('等待取消的正文关键词');
+  await page.evaluate(() => window.previewFsFailure({ readDelay: 350 }));
+  await page.getByRole('button', { name: '全文搜索', exact: true }).click();
+  await page.getByRole('button', { name: '停止搜索', exact: true }).click();
+  await page.waitForTimeout(400);
+  lazyLoading.cancelledSearchReads = bodyReads(await page.evaluate(() => window.previewReadCounts())) - beforeCancel;
+  assert(lazyLoading.cancelledSearchReads <= 1);
+  assert.equal(await page.locator('#tavern-vault-root .search-status').isVisible(), false);
+  await page.evaluate(() => window.previewFsFailure({ readDelay: 0 }));
+  await page.getByRole('searchbox', { name: '搜索收藏' }).fill('');
+  passed('只有点击全文搜索才逐条读取正文，不自动打开匹配项；停止搜索后不再继续扫描');
+
 
   await page.getByRole('button', { name: '收藏楼层', exact: true }).click();
   const floorForm = page.locator('#tavern-vault-root .number-sheet');
@@ -183,8 +230,11 @@ try {
   passed('按楼层编号收藏和多 HTML 页面切换');
   await page.getByRole('button', { name: '关闭储藏库', exact: true }).click();
   await page.getByRole('button', { name: '打开储藏库', exact: true }).click();
+  assert.equal(await page.locator('#tavern-vault-root .content iframe').count(), 0);
+  await page.locator('#tavern-vault-root .item').filter({ hasText: '归途中的双页便笺' }).click();
+  await page.getByRole('combobox', { name: '选择 HTML 页面' }).selectOption('1');
   await page.frameLocator('#tavern-vault-root .content iframe').getByText('第二张便笺', { exact: true }).waitFor();
-  passed('关闭重开后重新装载页面，不停留在空白阅读区');
+  passed('关闭重开先显示列表，点开后才重新读取，多 HTML 页切换正常');
 
   await page.getByRole('button', { name: '关闭储藏库', exact: true }).click();
   await page.evaluate(() => window.previewTaggedFloor());
@@ -372,6 +422,20 @@ try {
   await page.frameLocator('#tavern-vault-root .content iframe').getByRole('button', { name: '123', exact: true }).waitFor();
   passed('旧库整理取消不改文件，确认后变为 items/分类名/标题.txt，清理旧目录并保留源码页面交互');
 
+  await page.getByRole('button', { name: '关闭储藏库', exact: true }).click();
+  await page.evaluate(() => window.previewRemoveBody('旧时的片刻'));
+  await page.getByRole('button', { name: '打开储藏库', exact: true }).click();
+  await page.getByRole('button', { name: '重新读取文件夹', exact: true }).click();
+  await page.locator('#tavern-vault-root .item').filter({ hasText: '旧时的片刻' }).click();
+  await page.locator('#tavern-vault-root .read-error').waitFor();
+  await page.getByRole('button', { name: '编辑内容', exact: true }).click();
+  assert.equal(await page.locator('#tavern-vault-root .sheet-veil').isVisible(), false);
+  page.once('dialog', dialog => dialog.accept());
+  await page.getByRole('button', { name: '删除收藏', exact: true }).click();
+  await page.getByText('收藏及对应本地文件已删除。', { exact: true }).waitFor();
+  assert.equal(await page.locator('#tavern-vault-root .item').filter({ hasText: '旧时的片刻' }).count(), 0);
+  passed('缺失正文到打开时才提示，不能把空白作为正文编辑；确认后可清除缺失记录');
+
   const dimensions = [];
   for (const width of [390, 320]) {
     const narrow = await context.newPage();
@@ -461,14 +525,15 @@ try {
     const restoredHandle = await memory.get();
     const restored = new VaultStorage(window);
     await restored.attach(adapt(restoredHandle), false);
-    if (restored.entries[0].original !== original || restored.entries[0].id !== result.entry.id) throw new Error('原生文件恢复不一致');
+    if (restored.current || restored.entries.some(entry => Object.hasOwn(entry, 'original'))) throw new Error('列表预先保留正文');
+    if ((await restored.openEntry(restored.entries[0].id)).original !== original || restored.entries[0].id !== result.entry.id) throw new Error('原生文件恢复不一致');
     if (await restored.readPage(restored.entries[0], 0) !== '<button>原生保存</button>') throw new Error('原生 HTML 恢复不一致');
     const { editToken } = await import('/src/core.js');
     const edited = await restored.updateContent(result.entry.id, '<div>原生编辑已保存</div>', {
       confirmed: true, expectedToken: editToken(restored.entries[0]), expectedLibraryId: restored.meta.libraryId });
     if (edited.cleanupPending) throw new Error('原生旧文件清理未完成');
     const afterEdit = new VaultStorage(window); await afterEdit.attach(adapt(restoredHandle), false);
-    if (afterEdit.entries[0].original !== '<div>原生编辑已保存</div>') throw new Error('原生编辑恢复失败');
+    if ((await afterEdit.openEntry(afterEdit.entries[0].id)).original !== '<div>原生编辑已保存</div>') throw new Error('原生编辑恢复失败');
     const itemDirectory = await directory.getDirectoryHandle('items');
     const renamed = await afterEdit.edit(result.entry.id, { title: '原生/改名', categoryId: afterEdit.entries[0].categoryId,
       expectedToken: editToken(afterEdit.entries[0]), expectedLibraryId: afterEdit.meta.libraryId });
@@ -493,16 +558,16 @@ try {
       if (handle.kind !== 'directory') throw new Error('删除后仍有收藏文件');
       for await (const child of handle.values()) throw new Error('分类内仍有收藏文件');
     }
-    return { categoryFolderRoundTrip: true, categoryMoveRoundTrip: true, deleteRoundTrip: true, categoryTextOnly: true, namedFilesRoundTrip: true, titleRenameRoundTrip: true, confirmedEditRoundTrip: true, oldContentRemoved: true, kind: 'origin-private-file-system', directoryHandleNative: true, nativePermissionMethods,
+    return { lazyIndexOnly: true, categoryFolderRoundTrip: true, categoryMoveRoundTrip: true, deleteRoundTrip: true, categoryTextOnly: true, namedFilesRoundTrip: true, titleRenameRoundTrip: true, confirmedEditRoundTrip: true, oldContentRemoved: true, kind: 'origin-private-file-system', directoryHandleNative: true, nativePermissionMethods,
       originalRestored: true, pagesRestored: true, nativeIndexedDbHandleRoundTrip: true,
       userChosenExternalFolder: false };
   });
   await nativePage.close();
   passed('浏览器原生文件系统实际写入、重读与 IndexedDB 目录句柄恢复（不是外部文件夹授权）');
   const build = JSON.parse(await fs.readFile(path.join(root, 'dist/build-manifest.json'), 'utf8'));
-  const evidence = { date: new Date().toISOString(), kind: 'synthetic-browser', productVersion: '0.6.0', browser: browser.version(),
+  const evidence = { date: new Date().toISOString(), kind: 'synthetic-browser', productVersion: '0.7.0', browser: browser.version(),
     realSillyTavern: false, fileSystem: 'in-memory FileSystemDirectoryHandle adapter', build,
-    results, errors, dimensions, settingsLayout, expandedReading, nativeFs, screenshots: {} };
+    results, errors, dimensions, settingsLayout, expandedReading, nativeFs, lazyLoading, screenshots: {} };
   for (const name of await fs.readdir(evidenceRoot)) if (name.endsWith('.png')) {
     evidence.screenshots[name] = crypto.createHash('sha256').update(await fs.readFile(path.join(evidenceRoot, name))).digest('hex');
   }

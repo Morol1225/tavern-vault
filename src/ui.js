@@ -46,7 +46,7 @@ const SHELL = `
       </aside>
       <section class="list-pane" aria-label="收藏列表">
         <div class="list-heading"><h2 class="filter-name">全部收藏</h2><span class="result-count"></span></div>
-        <label class="search">${icon('search')}<input type="search" placeholder="搜索内容、标题或聊天" aria-label="搜索收藏" autocomplete="off"></label>
+        <label class="search">${icon('search')}<input type="search" placeholder="搜索标题、分类或来源" aria-label="搜索收藏" autocomplete="off"><button type="button" class="text-button search-content-button" data-action="search-content" title="点击后才逐条读取收藏正文">全文搜索</button></label><p class="search-status" role="status" hidden></p>
         <div class="items" role="list"></div>
       </section>
       <section class="reader" aria-label="收藏阅读区">
@@ -101,6 +101,7 @@ export class VaultUI {
     this.memory = memory;
     this.category = '*';
     this.query = '';
+    this.bodyMatches = null; this.searchController = null; this.searchEpoch = 0; this.formEpoch = 0;
     this.selectedId = null;
     this.view = 'page';
     this.pageIndex = 0;
@@ -146,6 +147,7 @@ export class VaultUI {
     };
     host.document.addEventListener('focusin', this.focusGuard, true);
     this.$('.search input').addEventListener('input', event => {
+      this.cancelContentSearch();
       this.query = event.target.value;
       this.renderList();
     });
@@ -218,6 +220,8 @@ export class VaultUI {
     if (this.busy) return;
     this.setExpanded(false, false);
     this.$('.veil').hidden = true;
+    this.cancelContentSearch(); this.query = ''; this.$('.search input').value = '';
+    this.selectedId = null; this.storage.releaseEntry(); this.$('.surface').classList.remove('has-selection');
     this.$('.sheet-veil').hidden = true;
     this.clearContentEditor();
     this.$('.number-veil').hidden = true;
@@ -265,6 +269,7 @@ export class VaultUI {
 
   async withBusy(action) {
     if (this.busy) return;
+    this.cancelContentSearch();
     this.busy = true;
     this.$('.surface').setAttribute('aria-busy', 'true');
     this.updateDisabled();
@@ -296,7 +301,7 @@ export class VaultUI {
       if (this.selectedId === item.dataset.entry && this.$('.surface').classList.contains('has-selection')) return;
       this.selectedId = item.dataset.entry;
       this.view = 'page';
-      this.pageIndex = this.selected?.content.pages.length ? 0 : -1;
+      this.pageIndex = 0;
       this.$('.surface').classList.add('has-selection');
       // Keep list buttons mounted across the two clicks so native dblclick reaches the same target.
       this.root.querySelectorAll('[data-entry]').forEach(button => {
@@ -308,11 +313,15 @@ export class VaultUI {
       return;
     }
     const category = event.target.closest('[data-category]');
-    if (category) { this.category = category.dataset.category; this.render(); return; }
+    if (category) { this.cancelContentSearch(); this.category = category.dataset.category; this.render(); return; }
     const button = event.target.closest('[data-action]');
     if (!button || button.disabled) return;
     const action = button.dataset.action;
-    if (action === 'open') { this.open(button); this.renderReader(); }
+    if (action === 'open') this.open(button);
+    if (action === 'search-content') {
+      if (this.searchController) { this.cancelContentSearch(); this.renderList(); }
+      else this.searchContent();
+    }
     if (action === 'close') this.close();
     if (action === 'connect') this.chooseDirectory(false);
     if (action === 'choose') this.chooseDirectory(true);
@@ -370,13 +379,14 @@ export class VaultUI {
       this.readerKey = '';
       this.notice('旧内容已清理完成，只保留当前内容。');
     });
-    if (action === 'edit' && this.selected) this.showForm('edit', this.selected);
-    if (action === 'reload-page') { this.readerKey = ''; this.renderReader(); }
+    if (action === 'edit' && this.selected) this.openSavedForm('edit');
+    if (action === 'reload-page') { this.storage.releaseEntry(); this.readerKey = ''; this.renderReader(); }
     if (action === 'expand') this.setExpanded(true);
     if (action === 'restore-reader') this.setExpanded(false);
     if (action === 'back-list') {
       this.setExpanded(false, false);
       this.$('.surface').classList.remove('has-selection');
+      this.selectedId = null; this.storage.releaseEntry(); this.renderList();
       this.$('.search input').focus();
     }
   }
@@ -408,6 +418,7 @@ export class VaultUI {
       if (!this.$('.sheet-veil').hidden) this.hideForm();
       else if (!this.$('.number-veil').hidden) this.$('.number-veil').hidden = true;
       else if (this.$('.surface').classList.contains('expanded')) this.setExpanded(false);
+      else if (this.searchController) { this.cancelContentSearch(); this.renderList(); }
       else this.close();
     }
     if (event.key === 'Tab') {
@@ -430,9 +441,44 @@ export class VaultUI {
     catch (error) { this.showError(error); }
   }
 
-  openContentEditor() {
+  openContentEditor() { return this.openSavedForm('content'); }
+
+  async openSavedForm(mode) {
     if (this.busy || !this.visible || !this.selected || !this.$('.sheet-veil').hidden || !this.$('.number-veil').hidden) return;
-    this.showForm('content', this.selected);
+    const id = this.selectedId; const root = this.storage.directory; const epoch = ++this.formEpoch;
+    try {
+      const entry = await this.storage.openEntry(id);
+      if (!this.alive || !this.visible || epoch !== this.formEpoch || id !== this.selectedId || this.storage.directory !== root || this.busy) return;
+      this.showForm(mode, entry);
+    } catch (error) { if (epoch === this.formEpoch && error.name !== 'AbortError') this.showError(error); }
+  }
+
+  cancelContentSearch() {
+    this.searchEpoch++; this.searchController?.abort(); this.searchController = null; this.bodyMatches = null;
+    this.text('.search-content-button', '全文搜索'); this.$('.search-status').hidden = true;
+  }
+
+  async searchContent() {
+    if (this.busy || !this.storage.connected) return;
+    const query = this.query.trim(); if (!query) { this.notice('请先输入要搜索的关键词。'); return; }
+    this.cancelContentSearch();
+    const epoch = this.searchEpoch; const controller = new AbortController(); this.searchController = controller;
+    this.text('.search-content-button', '停止搜索'); this.$('.search-status').hidden = false;
+    this.text('.search-status', '正在搜索正文…');
+    try {
+      const result = await this.storage.searchContent(query, { categoryId: this.category, signal: controller.signal,
+        onProgress: progress => {
+          if (this.alive && epoch === this.searchEpoch) this.text('.search-status', `正在搜索正文 ${progress.scanned}/${progress.total}，找到 ${progress.found} 条`);
+        } });
+      if (!this.alive || epoch !== this.searchEpoch) return;
+      this.bodyMatches = new Set(result.ids);
+      this.text('.search-status', `全文搜索：找到 ${result.ids.length} 条${result.issues.length ? `，${result.issues.length} 条无法读取` : ''}`);
+      this.renderList();
+    } catch (error) {
+      if (epoch === this.searchEpoch && error.name !== 'AbortError') { this.text('.search-status', friendlyError(error)); this.showError(error); }
+    } finally {
+      if (epoch === this.searchEpoch) { this.searchController = null; this.text('.search-content-button', '全文搜索'); }
+    }
   }
 
   clearContentEditor() {
@@ -441,7 +487,7 @@ export class VaultUI {
     this.originalEditText = '';
     this.expectedEditToken = null;
     this.editLibraryId = null;
-    if (this.mode === 'content') this.draft = null;
+    this.formEpoch++; this.draft = null; this.filteredDraft = null; this.text('.selection-preview', '');
   }
 
   showForm(mode, draft = null) {
@@ -587,6 +633,7 @@ export class VaultUI {
         this.$('.surface').classList.add('has-selection');
         this.notice(result.duplicate ? '这份内容已经收藏，为你打开已有记录。' : '已保存到电脑文件夹。');
       }
+      this.clearContentEditor();
       this.query = '';
       this.$('.search input').value = '';
       this.readerKey = '';
@@ -645,12 +692,12 @@ export class VaultUI {
   renderList() {
     const query = normalized(this.query);
     const entries = this.storage.entries.filter(entry => (this.category === '*' || entry.categoryId === this.category) &&
-      (!query || normalized([entry.title, entry.original, sourceLabel(entry.source), compactSource(entry.source).characterName].join('\n')).includes(query)));
+      (!query || (this.bodyMatches ? this.bodyMatches.has(entry.id) : this.storage.matchesMetadata(entry, query))));
     this.text('.result-count', `${entries.length} 条`);
     if (!entries.some(entry => entry.id === this.selectedId)) {
-      this.selectedId = entries[0]?.id || null;
-      this.pageIndex = this.selected?.content.pages.length ? 0 : -1;
-      this.readerKey = '';
+      this.selectedId = null; this.storage.releaseEntry();
+      this.$('.surface').classList.remove('has-selection');
+      this.pageIndex = 0; this.readerKey = '';
     }
     const list = this.$('.items');
     const scrollTop = list.scrollTop;
@@ -676,10 +723,8 @@ export class VaultUI {
       const title = this.host.document.createElement('h3'); title.textContent = entry.title;
       const source = this.host.document.createElement('p'); source.className = 'item-source'; source.textContent = sourceLabel(entry.source);
       const excerpt = this.host.document.createElement('p'); excerpt.className = 'excerpt';
-      const plainText = entry.original.replace(/```[\s\S]*?```|~~~[\s\S]*?~~~/g, ' ')
-        .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>|<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, ' ')
-        .replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
-      excerpt.textContent = plainText && normalized(plainText) !== normalized(entry.title) ? plainText.slice(0, 100) : entry.content.pages.length ? `已保存 ${entry.content.pages.length} 个 HTML 页面，可在阅读区打开。` : plainText;
+      const categoryName = this.storage.meta?.categories.find(value => value.id === entry.categoryId)?.name || '分类已缺失';
+      excerpt.textContent = `${categoryName} · ${entry.content.pages.length ? `${entry.content.pages.length} 个 HTML 页面` : '文字收藏'}`;
       const footer = this.host.document.createElement('div'); footer.className = 'item-footer';
       const type = this.host.document.createElement('span'); type.className = entry.content.pages.length ? 'type-tag html-tag' : 'type-tag';
       type.textContent = entry.content.pages.length ? 'HTML 页面' : '文字';
@@ -693,62 +738,65 @@ export class VaultUI {
 
   async renderReader() {
     if (!this.alive) return;
-    const entry = this.selected;
-    this.$('.reader-empty').hidden = Boolean(entry);
-    this.$('.reader-filled').hidden = !entry;
-    if (!entry) { this.setExpanded(false, false); this.readerToken++; this.$('.content').replaceChildren(); this.readerKey = ''; return; }
-    this.$('.cleanup-note').hidden = !entry.cleanup;
-    const key = `${entry.id}:${entry.updatedAt}:${entry.content.storageId || ''}:${this.view}:${this.pageIndex}`;
-    if (key === this.readerKey) return;
-    this.readerKey = key;
-    const token = ++this.readerToken;
-    this.previewEditToken = null;
-    this.text('.reader-title', entry.title);
-    this.text('.reader-category', this.storage.meta?.categories.find(category => category.id === entry.categoryId)?.name || '分类已缺失');
-    const source = compactSource(entry.source);
-    this.text('.reader-origin', `${source.chatId || '未取得聊天标识'} · ${source.characterName} · 楼层 #${source.messageId} · ${new Date(entry.savedAt).toLocaleString('zh-CN', { hour12: false })}`);
-    this.root.querySelectorAll('[data-view]').forEach(button => button.setAttribute('aria-selected', String(button.dataset.view === this.view)));
-    this.$('.page-tools').hidden = this.view !== 'page';
-    this.$('[data-action="reload-page"]').hidden = this.view !== 'page';
-    const content = this.$('.content');
-    content.setAttribute('aria-labelledby', `tv-tab-${this.view}`);
-    content.className = `content ${this.view}-view`;
-    content.replaceChildren();
-    this.$('.page-notes').hidden = true;
-    if (this.view === 'original') {
-      const pre = this.host.document.createElement('pre'); pre.textContent = entry.original; content.append(pre); return;
+    const metadata = this.selected;
+    this.$('.reader-empty').hidden = Boolean(metadata); this.$('.reader-filled').hidden = !metadata;
+    if (!metadata) {
+      this.setExpanded(false, false); this.readerToken++; this.previewEditToken = null;
+      this.storage.releaseEntry(); this.$('.content').replaceChildren(); this.readerKey = '';
+      if (this.storage.connected) {
+        this.text('.reader-empty h2', this.storage.entries.length ? '选择一条收藏开始阅读' : '这里还没有收藏');
+        this.text('.reader-empty p', this.storage.entries.length ? '从收藏列表打开一条，继续上次留下的片刻。' : '点击楼层旁的“收藏”，或上方的“收藏楼层”。');
+      }
+      return;
     }
-    const select = this.$('.page-select'); select.replaceChildren();
-    entry.content.pages.forEach((page, index) => {
-      const option = this.host.document.createElement('option'); option.value = String(index); option.textContent = page.label; select.append(option);
-    });
-    const snapshot = this.host.document.createElement('option'); snapshot.value = '-1'; snapshot.textContent = entry.schemaVersion >= 4 ? '文字预览' : '楼层显示快照'; select.append(snapshot);
-    if (!entry.content.pages[this.pageIndex]) this.pageIndex = -1;
-    select.value = String(this.pageIndex);
-    const loading = this.host.document.createElement('p'); loading.className = 'loading'; loading.textContent = '正在读取页面…'; content.append(loading);
+    if (!this.visible) return;
+    const keyFor = entry => `${entry.id}:${entry.updatedAt}:${entry.content.originalSha256}:${this.view}:${this.pageIndex}`;
+    if (keyFor(metadata) === this.readerKey) return;
+    this.readerKey = keyFor(metadata); const token = ++this.readerToken; const root = this.storage.directory;
+    this.previewEditToken = null;
+    this.text('.reader-title', metadata.title);
+    this.text('.reader-category', this.storage.meta?.categories.find(category => category.id === metadata.categoryId)?.name || '分类已缺失');
+    const source = compactSource(metadata.source);
+    this.text('.reader-origin', `${source.chatId || '未取得聊天标识'} · ${source.characterName} · 楼层 #${source.messageId} · ${new Date(metadata.savedAt).toLocaleString('zh-CN', { hour12: false })}`);
+    this.$('.cleanup-note').hidden = !metadata.cleanup;
+    this.root.querySelectorAll('[data-view]').forEach(button => button.setAttribute('aria-selected', String(button.dataset.view === this.view)));
+    this.$('.page-tools').hidden = this.view !== 'page'; this.$('[data-action="reload-page"]').hidden = this.view !== 'page';
+    const content = this.$('.content'); content.setAttribute('aria-labelledby', `tv-tab-${this.view}`); content.className = `content ${this.view}-view`;
+    content.replaceChildren(); this.$('.page-notes').hidden = true;
+    const loading = this.host.document.createElement('p'); loading.className = 'loading'; loading.textContent = '正在读取收藏…'; content.append(loading);
+    const active = () => this.alive && token === this.readerToken && this.visible && this.selectedId === metadata.id && this.storage.directory === root;
     try {
-      const html = await this.storage.readPage(entry, this.pageIndex);
-      if (!this.alive || token !== this.readerToken || !this.visible) return;
-      const frame = this.host.document.createElement('iframe');
-      frame.title = `${entry.title} — ${this.pageIndex === -1 ? '显示快照' : entry.content.pages[this.pageIndex].label}`;
-      frame.setAttribute('sandbox', 'allow-scripts');
-      frame.setAttribute('referrerpolicy', 'no-referrer');
+      const entry = await this.storage.openEntry(metadata.id); if (!active()) return;
+      if (this.view === 'original') {
+        const pre = this.host.document.createElement('pre'); pre.textContent = entry.original; content.replaceChildren(pre); this.readerKey = keyFor(entry); return;
+      }
+      const select = this.$('.page-select'); select.replaceChildren();
+      entry.content.pages.forEach((page, index) => {
+        const option = this.host.document.createElement('option'); option.value = String(index); option.textContent = page.label; select.append(option);
+      });
+      const snapshot = this.host.document.createElement('option'); snapshot.value = '-1'; snapshot.textContent = entry.schemaVersion >= 4 ? '文字预览' : '楼层显示快照'; select.append(snapshot);
+      if (!entry.content.pages[this.pageIndex]) this.pageIndex = -1;
+      select.value = String(this.pageIndex); this.readerKey = keyFor(entry);
+      const html = await this.storage.readPage(entry, this.pageIndex); if (!active()) return;
+      const frame = this.host.document.createElement('iframe'); frame.title = `${entry.title} — ${this.pageIndex === -1 ? '文字预览' : entry.content.pages[this.pageIndex].label}`;
+      frame.setAttribute('sandbox', 'allow-scripts'); frame.setAttribute('referrerpolicy', 'no-referrer');
       this.previewEditToken = this.host.window.crypto.randomUUID();
       frame.srcdoc = preparePreview(html, entry.source.origin || '', this.host.document, { token: this.previewEditToken, targetOrigin: this.host.window.location.origin });
       content.replaceChildren(frame);
       const notes = entry.content.warnings || [];
       if (notes.length) { this.text('.page-notes', notes.join(' ')); this.$('.page-notes').hidden = false; }
     } catch (error) {
-      if (token !== this.readerToken) return;
-      content.replaceChildren();
-      const message = this.host.document.createElement('p'); message.className = 'read-error';
-      message.textContent = `${friendlyError(error)} 原文仍可切换查看。`;
-      content.append(message);
+      if (!active() || error.name === 'AbortError') return;
+      content.replaceChildren(); const message = this.host.document.createElement('p'); message.className = 'read-error';
+      message.textContent = `${friendlyError(error)} 请检查文件后重新读取。`;
+      const retry = this.host.document.createElement('button'); retry.type = 'button'; retry.className = 'text-button'; retry.dataset.action = 'reload-page'; retry.textContent = '重试读取';
+      message.append(this.host.document.createElement('br'), retry); content.append(message);
     }
   }
 
   destroy() {
     this.alive = false;
+    this.cancelContentSearch(); this.storage.releaseEntry();
     this.readerToken++;
     this.host.document.removeEventListener('focusin', this.focusGuard, true);
     this.host.window.removeEventListener('message', this.previewMessage);

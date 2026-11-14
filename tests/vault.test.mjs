@@ -39,7 +39,7 @@ test('新实例逐字恢复 CRLF、分类与 HTML 交互源码，多页预览全
   const { directory, storage } = await setup();
   const text = draft().original + '\n```html\n<div>第二页</div>\n```';
   const saved = await storage.save(draft(text), { ...options, newCategory: 'HTML' });
-  const reopened = new VaultStorage({}); await reopened.attach(directory, false); const entry = reopened.entries[0];
+  const reopened = new VaultStorage({}); await reopened.attach(directory, false); const entry = await reopened.openEntry(reopened.entries[0].id);
   assert.equal(entry.id, saved.entry.id); assert.equal(entry.original, text); assert.equal(entry.content.pages.length, 2);
   assert.match(await reopened.readPage(entry, 0), /onclick="this.textContent=1"/);
   assert.equal(await reopened.readPage(entry, 1), '<div>第二页</div>');
@@ -132,10 +132,10 @@ test('确认修改在同一个标题 TXT 中替换内容，页面重新生成，
 test('正文写入失败保留原文件，索引更新失败时明确说明已写入 TXT，重读后可补全记录', async () => {
   const { directory, storage } = await setup(); const { entry } = await storage.save(draft('旧正文'), options);
   directory.state.fail = '/重逢的片刻.txt'; await assert.rejects(storage.updateContent(entry.id, '新正文', confirmation(storage, entry)), error => error.name === 'QuotaExceededError');
-  directory.state.fail = ''; await storage.load(); assert.equal(storage.entries[0].original, '旧正文');
-  directory.state.fail = '/tavern-vault.json'; await assert.rejects(storage.updateContent(entry.id, '新正文', confirmation(storage, storage.entries[0])), /正文已写入 TXT/);
-  directory.state.fail = ''; await storage.load(); assert.equal(storage.entries[0].original, '新正文');
-  await storage.updateContent(entry.id, '新正文', confirmation(storage, storage.entries[0]));
+  directory.state.fail = ''; await storage.load(); assert.equal((await storage.openEntry(storage.entries[0].id)).original, '旧正文');
+  directory.state.fail = '/tavern-vault.json'; await assert.rejects(storage.updateContent(entry.id, '新正文', confirmation(storage, await storage.openEntry(storage.entries[0].id))), /正文已写入 TXT/);
+  directory.state.fail = ''; await storage.load(); assert.equal((await storage.openEntry(storage.entries[0].id)).original, '新正文');
+  await storage.updateContent(entry.id, '新正文', confirmation(storage, await storage.openEntry(storage.entries[0].id)));
   assert.equal((await rootRecord(directory)).entries[0].content.originalSha256, await digest('新正文'));
 });
 
@@ -167,7 +167,7 @@ test('外部改写 TXT 会被读取，过期编辑、整理或删除及换库操
   await assert.rejects(storage.edit(entry.id, { ...options, title: '过期整理', ...stale }), /别处修改/);
   await assert.rejects(storage.delete(entry.id, stale), /别处修改/);
   await assert.rejects(storage.delete(entry.id, { ...stale, expectedLibraryId: 'other' }), /更换了收藏库/);
-  assert.equal(directory.state.writes, writes); await storage.load(); assert.equal(storage.entries[0].original, '<button>外部修改</button>');
+  assert.equal(directory.state.writes, writes); await storage.load(); assert.equal((await storage.openEntry(storage.entries[0].id)).original, '<button>外部修改</button>');
   assert.equal(storage.entries[0].content.pages.length, 1);
 });
 
@@ -309,10 +309,10 @@ test('兼容读取旧库格式，刷新不迁移，确认整理后按分类保�
     assert.equal(await storage.readPage(storage.entries[0], 1), fixture.pages[1]);
     await assert.rejects(storage.migrate({ confirmed: false }), /尚未确认/); assert.deepEqual(await filesIn(directory), before);
     const result = await storage.migrate({ confirmed: true, expectedLibraryId: storage.meta.libraryId }); assert.equal(result.converted, 1); assert.equal(result.cleanupPending, 0);
-    assert.equal(storage.entries[0].original, fixture.original); assert.deepEqual(storage.entries[0].source, compactSource(fixture.record.source));
+    assert.equal((await storage.openEntry(storage.entries[0].id)).original, fixture.original); assert.deepEqual(storage.entries[0].source, compactSource(fixture.record.source));
     assert.equal(storage.entries[0].savedAt, fixture.record.savedAt); assert.equal(storage.legacyCount, 0);
     assert.deepEqual(Object.keys(await filesIn(directory)).sort(), ['/items/未分类/以前的收藏.txt', '/tavern-vault.json']);
-    const reopened = new VaultStorage({}); await reopened.attach(directory, false); assert.equal(reopened.entries[0].original, fixture.original);
+    const reopened = new VaultStorage({}); await reopened.attach(directory, false); assert.equal((await reopened.openEntry(reopened.entries[0].id)).original, fixture.original);
   }
 });
 
@@ -336,7 +336,7 @@ test('旧目录中的未知文件保留，转换后的收藏可读，明确检�
 test('未迁移的旧收藏也可以确认删除，成功后没有 TXT 副本或旧目录', async () => {
   for (const version of [1, 2, 3]) {
     const { directory, storage } = await setup(); await legacyFixture(directory, version); await storage.load();
-    assert.equal((await storage.delete(storage.entries[0].id, confirmation(storage, storage.entries[0]))).cleanupPending, false);
+    assert.equal((await storage.delete(storage.entries[0].id, confirmation(storage, await storage.openEntry(storage.entries[0].id)))).cleanupPending, false);
     assert.deepEqual(Object.keys(await filesIn(directory)), ['/tavern-vault.json']);
   }
 });
@@ -344,7 +344,7 @@ test('未迁移的旧收藏也可以确认删除，成功后没有 TXT 副本或
 test('格式 3 已编辑内容集和待清理根副本也能合并为一个 TXT', async () => {
   const { directory, storage } = await setup(); const fixture = await legacyFixture(directory, 3, true);
   await storage.load(); const result = await storage.migrate({ confirmed: true, expectedLibraryId: storage.meta.libraryId });
-  assert.equal(result.cleanupPending, 0); assert.equal(storage.entries[0].original, fixture.original);
+  assert.equal(result.cleanupPending, 0); assert.equal((await storage.openEntry(storage.entries[0].id)).original, fixture.original);
   assert.deepEqual(Object.keys(await filesIn(directory)).sort(), ['/items/未分类/以前的收藏.txt', '/tavern-vault.json']);
 });
 
@@ -361,8 +361,8 @@ test('同一分类的标题重名加序号，不同分类可各自使用原标�
   const items = await directory.getDirectoryHandle('items');
   assert.equal((await items.getDirectoryHandle('空分类')).children.size, 0);
   const reopened = new VaultStorage({}); await reopened.attach(directory, false);
-  assert.equal(reopened.entries.find(entry => entry.id === a.id).original, '剧情正文');
-  assert.equal(reopened.entries.find(entry => entry.id === b.id).original, '页面正文');
+  assert.equal((await reopened.openEntry(a.id)).original, '剧情正文');
+  assert.equal((await reopened.openEntry(b.id)).original, '页面正文');
 });
 
 test('分类名特殊字符及截短重名会分配不同目录，不接管未知同名目录', async () => {
@@ -393,7 +393,7 @@ test('确认改分类会移动 TXT，遇到目标同名文件加序号，不改�
   assert.equal(files['/items/信件/重逢的片刻.txt'], '目标已有正文');
   assert.equal(files['/items/信件/重逢的片刻 (2).txt'], '要移动的正文');
   const reopened = new VaultStorage({}); await reopened.attach(directory, false);
-  assert.equal(reopened.entries.find(entry => entry.id === a.id).original, a.original);
+  assert.equal((await reopened.openEntry(a.id)).original, a.original);
 });
 
 test('跨分类移动的正文或索引写入失败时原文件仍在，旧位置清理失败可重载后重试', async () => {
@@ -455,7 +455,7 @@ test('旧平铺 TXT 移动提交失败不丢原文件，未整理时也可以直
   const before = await filesIn(directory); directory.state.fail = '/tavern-vault.json';
   await assert.rejects(storage.migrate({ confirmed: true, expectedLibraryId: storage.meta.libraryId }));
   directory.state.fail = ''; assert.deepEqual(await filesIn(directory), before);
-  assert.equal((await storage.delete(storage.entries[0].id, confirmation(storage, storage.entries[0]))).cleanupPending, false);
+  assert.equal((await storage.delete(storage.entries[0].id, confirmation(storage, await storage.openEntry(storage.entries[0].id)))).cleanupPending, false);
   assert.deepEqual(Object.keys(await filesIn(directory)), ['/tavern-vault.json']);
 });
 
@@ -468,4 +468,89 @@ test('分类目录越界、重复目录与收藏的目录分类不一致时拒�
   const meta = await rootRecord(directory);
   assert.throws(() => validateMeta({ ...meta, categories: [...meta.categories, { id: 'other', name: '另一分类', folder: '未分类' }] }), /分类文件夹/);
   assert.throws(() => validateMeta({ ...meta, entries: [{ ...meta.entries[0], content: { ...meta.entries[0].content, folder: '另一分类' } }] }), /分类文件夹不一致/);
+});
+
+
+function textReads(directory) {
+  return Object.values(Object.fromEntries(Object.entries(directory.state.reads).filter(([path]) => path.endsWith('.txt')))).reduce((sum, value) => sum + value, 0);
+}
+async function lazyFixture(count = 4, body = '正文中独有的关键词 BODY_ONLY_TOKEN') {
+  const { directory, storage } = await setup(); const category = await storage.addCategory('阅读');
+  const folder = storage.categoryFolder(category); const target = await (await directory.getDirectoryHandle('items')).getDirectoryHandle(folder);
+  const sha256 = await digest(body); const now = '2026-11-14T00:00:00.000Z'; const records = [];
+  for (let index = 0; index < count; index++) {
+    const name = `记录${index}.txt`; (await target.getFileHandle(name, { create: true })).value = body;
+    records.push({ schemaVersion: 5, id: `lazy-${index}`, title: `标题 ${index}`, categoryId: category, savedAt: now, updatedAt: now,
+      source: { chatId: '按需读取测试', characterName: '旅人', messageId: index },
+      content: { folder, originalFile: name, originalSha256: sha256, pages: [], warnings: [] } });
+  }
+  const meta = await rootRecord(directory); meta.entries = records; (await directory.getFileHandle(META_FILE)).value = JSON.stringify(meta);
+  directory.state.reads = {}; await storage.load(); return { directory, storage, records, body, target };
+}
+
+test('两千条大正文收藏载入列表时零 TXT 读取，只缓存当前打开的一条', async () => {
+  const { directory, storage, body } = await lazyFixture(2000, '大正文测试\n' + '甲'.repeat(128 * 1024));
+  assert.equal(textReads(directory), 0); assert.equal(storage.entries.length, 2000);
+  assert(storage.entries.every(entry => !Object.hasOwn(entry, 'original'))); assert.equal(storage.current, null);
+  const opened = await Promise.all([storage.openEntry('lazy-17'), storage.openEntry('lazy-17')]);
+  assert.equal(opened[0].original, body); assert.equal(opened[0], opened[1]); assert.equal(textReads(directory), 1);
+  await storage.readPage(opened[0], -1); assert.equal(textReads(directory), 1);
+  await storage.openEntry('lazy-22'); assert.equal(textReads(directory), 2); assert.equal(storage.current.id, 'lazy-22');
+  assert(storage.entries.every(entry => !Object.hasOwn(entry, 'original')));
+  storage.releaseEntry(); assert.equal(storage.current, null); await storage.load(); assert.equal(textReads(directory), 2);
+});
+
+test('普通元数据搜索不读正文，主动全文搜索逐条读且只返回编号，不污染当前正文缓存', async () => {
+  const { directory, storage } = await lazyFixture(5);
+  assert(storage.entries.every(entry => storage.matchesMetadata(entry, '阅读')));
+  assert.equal(storage.entries.filter(entry => storage.matchesMetadata(entry, 'BODY_ONLY_TOKEN')).length, 0);
+  assert.equal(textReads(directory), 0);
+  const opened = await storage.openEntry('lazy-2'); const before = textReads(directory);
+  const result = await storage.searchContent('BODY_ONLY_TOKEN');
+  assert.equal(result.ids.length, 5); assert.equal(result.reads, 5); assert.equal(textReads(directory), before + 5);
+  assert.equal(storage.current, opened); assert(storage.entries.every(entry => !Object.hasOwn(entry, 'original')));
+  assert.doesNotMatch(JSON.stringify(result), /正文中独有|original/);
+  const metaResult = await storage.searchContent('按需读取测试'); assert.equal(metaResult.reads, 0); assert.equal(metaResult.ids.length, 5);
+  const empty = await storage.searchContent('  '); assert.equal(empty.reads, 0);
+});
+
+test('正文搜索可以中途取消，按分类扫描，不会偷偷填充其他收藏正文', async () => {
+  const { directory, storage } = await lazyFixture(8); const controller = new AbortController();
+  await assert.rejects(storage.searchContent('BODY_ONLY_TOKEN', { signal: controller.signal,
+    onProgress: value => { if (value.scanned === 2) controller.abort(); } }), error => error.name === 'AbortError');
+  assert.equal(textReads(directory), 2); assert.equal(storage.current, null);
+  const before = textReads(directory); const result = await storage.searchContent('BODY_ONLY_TOKEN', { categoryId: UNFILED });
+  assert.equal(result.ids.length, 0); assert.equal(textReads(directory), before);
+});
+
+test('快速切换、释放和更换库会丢弃迟到的正文读取，只有最后选择生效', async () => {
+  const { directory, storage } = await lazyFixture(3); directory.state.readDelay = 10;
+  const old = storage.openEntry('lazy-0'); const latest = storage.openEntry('lazy-1');
+  const result = await Promise.allSettled([old, latest]);
+  assert.equal(result[0].status, 'rejected'); assert.equal(result[0].reason.name, 'AbortError');
+  assert.equal(result[1].status, 'fulfilled'); assert.equal(storage.current.id, 'lazy-1');
+  const pending = storage.openEntry('lazy-2'); storage.releaseEntry(); await assert.rejects(pending, error => error.name === 'AbortError');
+  assert.equal(storage.current, null);
+  directory.state.readDelay = 0;
+  const other = await setup(); const future = storage.openEntry('lazy-2'); const observed = future.catch(error => error);
+  await storage.attach(other.directory, false); const value = await observed;
+  assert.equal(value.name, 'AbortError'); assert.equal(storage.current, null); assert.equal(storage.entries.length, 0);
+});
+
+test('缺失 TXT 不妨碍目录列表，选中时才报错，确认可移除缺失记录而不影响其他收藏', async () => {
+  const { directory, storage, target } = await lazyFixture(2); await target.removeEntry('记录0.txt');
+  await storage.load(); assert.equal(storage.entries.length, 2); assert.equal(textReads(directory), 0);
+  await assert.rejects(storage.openEntry('lazy-0'), error => error.name === 'NotFoundError');
+  assert.equal(storage.current, null); await storage.openEntry('lazy-1'); assert.equal(textReads(directory), 1);
+  const absent = storage.entries.find(entry => entry.id === 'lazy-0');
+  await storage.delete(absent.id, confirmation(storage, absent)); assert.equal(storage.entries.length, 1); assert.equal(storage.entries[0].id, 'lazy-1');
+});
+
+test('新收藏只核对可能重复的目标，不会为去重读取整个库', async () => {
+  const { directory, storage, body } = await lazyFixture(40); directory.state.reads = {};
+  await storage.save(draft('新增的独立正文'), options); assert.equal(textReads(directory), 1);
+  directory.state.reads = {};
+  const duplicate = await storage.save({ ...draft(body), source: { chatId: '按需读取测试', characterName: '旅人', messageId: 17 } }, options);
+  assert.equal(duplicate.duplicate, true); assert.equal(duplicate.entry.id, 'lazy-17'); assert.equal(textReads(directory), 1);
+  assert(storage.entries.every(entry => !Object.hasOwn(entry, 'original')));
 });

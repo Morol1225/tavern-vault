@@ -1,4 +1,4 @@
-import { PRODUCT, UNFILED, META_FILE, assert, normalized, safeId, newId, digest, validateMeta, validateEntry, extractHtmlPages, editToken, titleFileBase, contentFileNames, compactSource, textFilePath } from './core.js';
+import { PRODUCT, UNFILED, META_FILE, assert, normalized, safeId, newId, digest, validateMeta, validateEntry, extractHtmlPages, editToken, titleFileBase, contentFileNames, compactSource, textFilePath, sourceLabel } from './core.js';
 
 async function readFile(directory, name) { return (await (await directory.getFileHandle(name)).getFile()).text(); }
 async function optionalFile(directory, name) {
@@ -31,6 +31,7 @@ export class VaultStorage {
   constructor(environment = globalThis) {
     this.environment = environment; this.directory = null; this.meta = null;
     this.entries = []; this.issues = []; this.fileNames = []; this.rootNames = []; this.queue = Promise.resolve();
+    this.current = null; this.currentDirectory = null; this.pendingRead = null; this.readEpoch = 0;
   }
   get connected() { return Boolean(this.directory && this.meta); }
   get legacyCount() { return this.entries.filter(entry => entry.schemaVersion !== 5).length; }
@@ -42,7 +43,8 @@ export class VaultStorage {
   }
   async attach(directory, initialize = true) {
     assert(directory?.kind === 'directory', '请选择一个文件夹。');
-    const prior = { directory: this.directory, meta: this.meta, entries: this.entries, issues: this.issues, fileNames: this.fileNames, rootNames: this.rootNames };
+    const prior = { directory: this.directory, meta: this.meta, entries: this.entries, issues: this.issues, fileNames: this.fileNames, rootNames: this.rootNames,
+      current: this.current, currentDirectory: this.currentDirectory };
     try {
       assert(await directory.queryPermission({ mode: 'readwrite' }) === 'granted', '尚未获得文件夹的读写权限，请重新授权。');
       let raw = await optionalFile(directory, META_FILE);
@@ -60,17 +62,21 @@ export class VaultStorage {
       this.meta = validateMeta(JSON.parse(raw)); this.directory = directory; await this.load();
     } catch (error) { Object.assign(this, prior); throw error; }
   }
-  async readRecord(record) {
+  async readOriginal(record, root = this.directory) {
     validateEntry(record, record.id);
-    const items = await this.directory.getDirectoryHandle('items');
-    const directory = record.schemaVersion >= 4 ? await this.textDirectory(record) : await legacyContent(await items.getDirectoryHandle(record.id), record);
-    const original = await readFile(directory, record.content.originalFile);
+    const items = await root.getDirectoryHandle('items');
+    const directory = record.schemaVersion >= 4 ? await this.textDirectory(record, false, root) : await legacyContent(await items.getDirectoryHandle(record.id), record);
+    return readFile(directory, record.content.originalFile);
+  }
+  async readRecord(record, root = this.directory) {
+    const original = await this.readOriginal(record, root);
     const sha256 = await digest(original);
     if (record.schemaVersion < 4) assert(sha256 === record.content.originalSha256, '原文已变动，校验不一致');
     return record.schemaVersion >= 4 ? { ...record, original, content: { ...record.content, originalSha256: sha256, pages: pageIndex(original) } }
       : { ...record, original };
   }
   async load() {
+    this.releaseEntry();
     assert(this.directory && await this.permission(), '文件夹需要重新授权，请点击“重新授权”。');
     const meta = validateMeta(JSON.parse(await readFile(this.directory, META_FILE)));
     const items = await this.directory.getDirectoryHandle('items');
@@ -87,13 +93,55 @@ export class VaultStorage {
         assert(entry.schemaVersion < 4, 'TXT 收藏应登记在收藏库配置中。'); records.push(entry);
       } catch (error) { if (['NotAllowedError', 'SecurityError'].includes(error.name)) throw error; issues.push({ id: handle.name, message: error.message }); }
     }
-    const entries = [];
-    for (const record of records) {
-      try { entries.push(await this.readRecord(record)); }
-      catch (error) { if (['NotAllowedError', 'SecurityError'].includes(error.name)) throw error; issues.push({ id: record.id, message: error.message }); }
-    }
-    this.meta = meta; this.entries = entries.sort((a, b) => b.savedAt.localeCompare(a.savedAt)); this.issues = issues; await this.refreshNames();
+    this.meta = meta; this.entries = records.map(recordOnly).sort((a, b) => b.savedAt.localeCompare(a.savedAt)); this.issues = issues; await this.refreshNames();
     return this.entries;
+  }
+  releaseEntry() {
+    this.readEpoch++; this.current = null; this.currentDirectory = null; this.pendingRead = null;
+  }
+  openEntry(id, { reload = false } = {}) {
+    const record = this.entries.find(entry => entry.id === id);
+    assert(record && safeId(id), '这条收藏已不存在，请重新读取文件夹。');
+    const root = this.directory;
+    const key = editToken(record);
+    if (!reload && this.currentDirectory === root && this.current?.id === id && editToken(this.current) === key) return Promise.resolve(this.current);
+    if (!reload && this.pendingRead?.root === root && this.pendingRead.id === id && this.pendingRead.key === key) return this.pendingRead.promise;
+    this.releaseEntry(); const epoch = this.readEpoch;
+    const promise = this.readRecord(record, root).then(entry => {
+      if (epoch !== this.readEpoch || this.directory !== root) throw new DOMException('已取消读取。', 'AbortError');
+      this.current = entry; this.currentDirectory = root;
+      this.entries = this.entries.map(value => value.id === id ? recordOnly(entry) : value);
+      return entry;
+    }).finally(() => { if (this.pendingRead?.promise === promise) this.pendingRead = null; });
+    this.pendingRead = { id, key, root, promise }; return promise;
+  }
+  matchesMetadata(entry, query) {
+    const source = compactSource(entry.source);
+    const category = this.meta?.categories.find(value => value.id === entry.categoryId)?.name || '';
+    return normalized([entry.title, category, sourceLabel(entry.source), source.characterName].join('\n')).includes(normalized(query));
+  }
+  async searchContent(query, { categoryId = '*', signal, onProgress } = {}) {
+    const needle = normalized(query); if (!needle) return { ids: [], scanned: 0, reads: 0, issues: [] };
+    const root = this.directory;
+    const records = this.entries.filter(entry => categoryId === '*' || entry.categoryId === categoryId);
+    const result = { ids: [], scanned: 0, reads: 0, issues: [] };
+    const active = () => { if (signal?.aborted || this.directory !== root) throw new DOMException('已停止全文搜索。', 'AbortError'); };
+    for (const record of records) {
+      active();
+      if (this.matchesMetadata(record, needle)) result.ids.push(record.id);
+      else {
+        try {
+          const original = await this.readOriginal(record, root); result.reads++; active();
+          if (normalized(original).includes(needle)) result.ids.push(record.id);
+        } catch (error) {
+          if (['AbortError', 'NotAllowedError', 'SecurityError'].includes(error.name)) throw error;
+          result.issues.push({ id: record.id, message: error.message || '无法读取' });
+        }
+      }
+      result.scanned++; onProgress?.({ scanned: result.scanned, total: records.length, found: result.ids.length });
+      if (result.scanned % 16 === 0) await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    active(); return result;
   }
   mutate(action) {
     const run = async () => {
@@ -155,8 +203,8 @@ export class VaultStorage {
     const folder = this.categoryFolder(categoryId, newCategory);
     return `${folder}/${this.previewFileName(title, entryId, folder)}`;
   }
-  async textDirectory(record, create = false) {
-    const items = await this.directory.getDirectoryHandle('items');
+  async textDirectory(record, create = false, root = this.directory) {
+    const items = await root.getDirectoryHandle('items');
     return record.content.folder ? items.getDirectoryHandle(record.content.folder, { create }) : items;
   }
   async getRecord(id) {
@@ -209,7 +257,8 @@ export class VaultStorage {
     let active = record; let cleanupPending = false;
     if (record.cleanup) { try { active = await this.finishCleanup(record); } catch { cleanupPending = true; } }
     const entry = { ...active, original };
-    this.entries = [entry, ...this.entries.filter(item => item.id !== entry.id)].sort((a, b) => b.savedAt.localeCompare(a.savedAt));
+    this.entries = [recordOnly(entry), ...this.entries.filter(item => item.id !== entry.id)].sort((a, b) => b.savedAt.localeCompare(a.savedAt));
+    this.releaseEntry(); this.current = entry; this.currentDirectory = this.directory;
     await this.refreshNames(); return { entry, cleanupPending };
   }
   async refreshNames() {
@@ -228,9 +277,14 @@ export class VaultStorage {
     return this.mutate(async () => {
       assert(typeof draft.original === 'string', '收藏草稿缺少原文。'); await this.load();
       const source = compactSource(draft.source); const hash = await digest(draft.original);
-      const duplicate = this.entries.find(entry => { const other = compactSource(entry.source); return entry.content.originalSha256 === hash &&
+      const candidates = this.entries.filter(entry => { const other = compactSource(entry.source); return entry.content.originalSha256 === hash &&
         other.chatId === source.chatId && other.characterName === source.characterName && other.messageId === source.messageId; });
-      if (duplicate) return { entry: duplicate, duplicate: true };
+      for (const candidate of candidates) {
+        try {
+          const entry = await this.readRecord(candidate);
+          if (entry.content.originalSha256 === hash) return { entry, duplicate: true };
+        } catch (error) { if (['NotAllowedError', 'SecurityError'].includes(error.name)) throw error; }
+      }
       const title = String(options.title || '').trim(); assert(title && title.length <= 160, '请填写标题，最多 160 个字符。');
       const categoryId = await this.ensureCategory(options); const now = new Date().toISOString();
       const record = { schemaVersion: 5, id: newId(), title, categoryId, savedAt: now, updatedAt: now, source,
@@ -332,7 +386,8 @@ export class VaultStorage {
       const entry = await this.getRecord(id);
       assert(entry.schemaVersion >= 4, '请先把旧收藏整理为分类 TXT。');
       const clean = await this.finishCleanup(recordOnly(entry));
-      this.entries = this.entries.map(value => value.id === id ? { ...clean, original: entry.original } : value);
+      this.entries = this.entries.map(value => value.id === id ? clean : value);
+      if (this.current?.id === id) this.current = { ...clean, original: entry.original };
       await this.refreshNames(); return clean;
     });
   }
@@ -356,10 +411,18 @@ export class VaultStorage {
     assert(options.confirmed === true, '尚未确认删除，本地文件未修改。');
     return this.mutate(async () => {
       assert(options.expectedLibraryId === this.meta.libraryId, '删除期间更换了收藏库，已停止。');
-      const entry = await this.getRecord(id); this.checkExpected(entry, options);
+      let entry;
+      try { entry = await this.getRecord(id); }
+      catch (error) {
+        if (error.name !== 'NotFoundError') throw error;
+        entry = this.meta.entries?.find(value => value.id === id) || this.entries.find(value => value.id === id);
+        assert(entry, '这条收藏已不存在，请重新读取文件夹。');
+      }
+      this.checkExpected(entry, options);
       await this.writeIndex({ entries: (this.meta.entries || []).filter(item => item.id !== id),
         deleted: [...(this.meta.deleted || []), { entry: recordOnly(entry), deletedAt: new Date().toISOString() }] });
       this.entries = this.entries.filter(item => item.id !== id);
+      if (this.current?.id === id || this.pendingRead?.id === id) this.releaseEntry();
       await this.finishDeletions(); await this.refreshNames(); return { cleanupPending: this.pendingDeleteCount > 0 };
     });
   }
@@ -375,9 +438,9 @@ export class VaultStorage {
   retryDeletions() { return this.mutate(async () => { await this.finishDeletions(); await this.refreshNames(); return this.pendingDeleteCount; }); }
   async readPage(entry, index = -1) {
     validateEntry(entry, entry.id);
+    entry = await this.openEntry(entry.id);
     if (entry.schemaVersion >= 4) {
-      const original = await readFile(await this.textDirectory(entry), entry.content.originalFile);
-      assert(await digest(original) === entry.content.originalSha256, 'TXT 内容已变化，请重新读取文件夹。');
+      const original = entry.original;
       if (index === -1) return plainPreview(original);
       const pages = extractHtmlPages(original); assert(Number.isInteger(index) && index >= 0 && index < pages.length, '页面编号无效。'); return pages[index].html;
     }

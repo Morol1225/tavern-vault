@@ -1,6 +1,6 @@
-/* 储藏库 v0.6.0 | SillyTavern 原生扩展 | 无远程代码依赖 */
+/* 储藏库 v0.7.0 | SillyTavern 原生扩展 | 无远程代码依赖 */
 // src/core.js
-const VERSION = '0.6.0';
+const VERSION = '0.7.0';
 const PRODUCT = 'tavern-vault';
 const SCHEMA_VERSION = 1;
 const UNFILED = 'uncategorized';
@@ -263,6 +263,7 @@ class VaultStorage {
   constructor(environment = globalThis) {
     this.environment = environment; this.directory = null; this.meta = null;
     this.entries = []; this.issues = []; this.fileNames = []; this.rootNames = []; this.queue = Promise.resolve();
+    this.current = null; this.currentDirectory = null; this.pendingRead = null; this.readEpoch = 0;
   }
   get connected() { return Boolean(this.directory && this.meta); }
   get legacyCount() { return this.entries.filter(entry => entry.schemaVersion !== 5).length; }
@@ -274,7 +275,8 @@ class VaultStorage {
   }
   async attach(directory, initialize = true) {
     assert(directory?.kind === 'directory', '请选择一个文件夹。');
-    const prior = { directory: this.directory, meta: this.meta, entries: this.entries, issues: this.issues, fileNames: this.fileNames, rootNames: this.rootNames };
+    const prior = { directory: this.directory, meta: this.meta, entries: this.entries, issues: this.issues, fileNames: this.fileNames, rootNames: this.rootNames,
+      current: this.current, currentDirectory: this.currentDirectory };
     try {
       assert(await directory.queryPermission({ mode: 'readwrite' }) === 'granted', '尚未获得文件夹的读写权限，请重新授权。');
       let raw = await optionalFile(directory, META_FILE);
@@ -292,17 +294,21 @@ class VaultStorage {
       this.meta = validateMeta(JSON.parse(raw)); this.directory = directory; await this.load();
     } catch (error) { Object.assign(this, prior); throw error; }
   }
-  async readRecord(record) {
+  async readOriginal(record, root = this.directory) {
     validateEntry(record, record.id);
-    const items = await this.directory.getDirectoryHandle('items');
-    const directory = record.schemaVersion >= 4 ? await this.textDirectory(record) : await legacyContent(await items.getDirectoryHandle(record.id), record);
-    const original = await readFile(directory, record.content.originalFile);
+    const items = await root.getDirectoryHandle('items');
+    const directory = record.schemaVersion >= 4 ? await this.textDirectory(record, false, root) : await legacyContent(await items.getDirectoryHandle(record.id), record);
+    return readFile(directory, record.content.originalFile);
+  }
+  async readRecord(record, root = this.directory) {
+    const original = await this.readOriginal(record, root);
     const sha256 = await digest(original);
     if (record.schemaVersion < 4) assert(sha256 === record.content.originalSha256, '原文已变动，校验不一致');
     return record.schemaVersion >= 4 ? { ...record, original, content: { ...record.content, originalSha256: sha256, pages: pageIndex(original) } }
       : { ...record, original };
   }
   async load() {
+    this.releaseEntry();
     assert(this.directory && await this.permission(), '文件夹需要重新授权，请点击“重新授权”。');
     const meta = validateMeta(JSON.parse(await readFile(this.directory, META_FILE)));
     const items = await this.directory.getDirectoryHandle('items');
@@ -319,13 +325,55 @@ class VaultStorage {
         assert(entry.schemaVersion < 4, 'TXT 收藏应登记在收藏库配置中。'); records.push(entry);
       } catch (error) { if (['NotAllowedError', 'SecurityError'].includes(error.name)) throw error; issues.push({ id: handle.name, message: error.message }); }
     }
-    const entries = [];
-    for (const record of records) {
-      try { entries.push(await this.readRecord(record)); }
-      catch (error) { if (['NotAllowedError', 'SecurityError'].includes(error.name)) throw error; issues.push({ id: record.id, message: error.message }); }
-    }
-    this.meta = meta; this.entries = entries.sort((a, b) => b.savedAt.localeCompare(a.savedAt)); this.issues = issues; await this.refreshNames();
+    this.meta = meta; this.entries = records.map(recordOnly).sort((a, b) => b.savedAt.localeCompare(a.savedAt)); this.issues = issues; await this.refreshNames();
     return this.entries;
+  }
+  releaseEntry() {
+    this.readEpoch++; this.current = null; this.currentDirectory = null; this.pendingRead = null;
+  }
+  openEntry(id, { reload = false } = {}) {
+    const record = this.entries.find(entry => entry.id === id);
+    assert(record && safeId(id), '这条收藏已不存在，请重新读取文件夹。');
+    const root = this.directory;
+    const key = editToken(record);
+    if (!reload && this.currentDirectory === root && this.current?.id === id && editToken(this.current) === key) return Promise.resolve(this.current);
+    if (!reload && this.pendingRead?.root === root && this.pendingRead.id === id && this.pendingRead.key === key) return this.pendingRead.promise;
+    this.releaseEntry(); const epoch = this.readEpoch;
+    const promise = this.readRecord(record, root).then(entry => {
+      if (epoch !== this.readEpoch || this.directory !== root) throw new DOMException('已取消读取。', 'AbortError');
+      this.current = entry; this.currentDirectory = root;
+      this.entries = this.entries.map(value => value.id === id ? recordOnly(entry) : value);
+      return entry;
+    }).finally(() => { if (this.pendingRead?.promise === promise) this.pendingRead = null; });
+    this.pendingRead = { id, key, root, promise }; return promise;
+  }
+  matchesMetadata(entry, query) {
+    const source = compactSource(entry.source);
+    const category = this.meta?.categories.find(value => value.id === entry.categoryId)?.name || '';
+    return normalized([entry.title, category, sourceLabel(entry.source), source.characterName].join('\n')).includes(normalized(query));
+  }
+  async searchContent(query, { categoryId = '*', signal, onProgress } = {}) {
+    const needle = normalized(query); if (!needle) return { ids: [], scanned: 0, reads: 0, issues: [] };
+    const root = this.directory;
+    const records = this.entries.filter(entry => categoryId === '*' || entry.categoryId === categoryId);
+    const result = { ids: [], scanned: 0, reads: 0, issues: [] };
+    const active = () => { if (signal?.aborted || this.directory !== root) throw new DOMException('已停止全文搜索。', 'AbortError'); };
+    for (const record of records) {
+      active();
+      if (this.matchesMetadata(record, needle)) result.ids.push(record.id);
+      else {
+        try {
+          const original = await this.readOriginal(record, root); result.reads++; active();
+          if (normalized(original).includes(needle)) result.ids.push(record.id);
+        } catch (error) {
+          if (['AbortError', 'NotAllowedError', 'SecurityError'].includes(error.name)) throw error;
+          result.issues.push({ id: record.id, message: error.message || '无法读取' });
+        }
+      }
+      result.scanned++; onProgress?.({ scanned: result.scanned, total: records.length, found: result.ids.length });
+      if (result.scanned % 16 === 0) await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    active(); return result;
   }
   mutate(action) {
     const run = async () => {
@@ -387,8 +435,8 @@ class VaultStorage {
     const folder = this.categoryFolder(categoryId, newCategory);
     return `${folder}/${this.previewFileName(title, entryId, folder)}`;
   }
-  async textDirectory(record, create = false) {
-    const items = await this.directory.getDirectoryHandle('items');
+  async textDirectory(record, create = false, root = this.directory) {
+    const items = await root.getDirectoryHandle('items');
     return record.content.folder ? items.getDirectoryHandle(record.content.folder, { create }) : items;
   }
   async getRecord(id) {
@@ -441,7 +489,8 @@ class VaultStorage {
     let active = record; let cleanupPending = false;
     if (record.cleanup) { try { active = await this.finishCleanup(record); } catch { cleanupPending = true; } }
     const entry = { ...active, original };
-    this.entries = [entry, ...this.entries.filter(item => item.id !== entry.id)].sort((a, b) => b.savedAt.localeCompare(a.savedAt));
+    this.entries = [recordOnly(entry), ...this.entries.filter(item => item.id !== entry.id)].sort((a, b) => b.savedAt.localeCompare(a.savedAt));
+    this.releaseEntry(); this.current = entry; this.currentDirectory = this.directory;
     await this.refreshNames(); return { entry, cleanupPending };
   }
   async refreshNames() {
@@ -460,9 +509,14 @@ class VaultStorage {
     return this.mutate(async () => {
       assert(typeof draft.original === 'string', '收藏草稿缺少原文。'); await this.load();
       const source = compactSource(draft.source); const hash = await digest(draft.original);
-      const duplicate = this.entries.find(entry => { const other = compactSource(entry.source); return entry.content.originalSha256 === hash &&
+      const candidates = this.entries.filter(entry => { const other = compactSource(entry.source); return entry.content.originalSha256 === hash &&
         other.chatId === source.chatId && other.characterName === source.characterName && other.messageId === source.messageId; });
-      if (duplicate) return { entry: duplicate, duplicate: true };
+      for (const candidate of candidates) {
+        try {
+          const entry = await this.readRecord(candidate);
+          if (entry.content.originalSha256 === hash) return { entry, duplicate: true };
+        } catch (error) { if (['NotAllowedError', 'SecurityError'].includes(error.name)) throw error; }
+      }
       const title = String(options.title || '').trim(); assert(title && title.length <= 160, '请填写标题，最多 160 个字符。');
       const categoryId = await this.ensureCategory(options); const now = new Date().toISOString();
       const record = { schemaVersion: 5, id: newId(), title, categoryId, savedAt: now, updatedAt: now, source,
@@ -564,7 +618,8 @@ class VaultStorage {
       const entry = await this.getRecord(id);
       assert(entry.schemaVersion >= 4, '请先把旧收藏整理为分类 TXT。');
       const clean = await this.finishCleanup(recordOnly(entry));
-      this.entries = this.entries.map(value => value.id === id ? { ...clean, original: entry.original } : value);
+      this.entries = this.entries.map(value => value.id === id ? clean : value);
+      if (this.current?.id === id) this.current = { ...clean, original: entry.original };
       await this.refreshNames(); return clean;
     });
   }
@@ -588,10 +643,18 @@ class VaultStorage {
     assert(options.confirmed === true, '尚未确认删除，本地文件未修改。');
     return this.mutate(async () => {
       assert(options.expectedLibraryId === this.meta.libraryId, '删除期间更换了收藏库，已停止。');
-      const entry = await this.getRecord(id); this.checkExpected(entry, options);
+      let entry;
+      try { entry = await this.getRecord(id); }
+      catch (error) {
+        if (error.name !== 'NotFoundError') throw error;
+        entry = this.meta.entries?.find(value => value.id === id) || this.entries.find(value => value.id === id);
+        assert(entry, '这条收藏已不存在，请重新读取文件夹。');
+      }
+      this.checkExpected(entry, options);
       await this.writeIndex({ entries: (this.meta.entries || []).filter(item => item.id !== id),
         deleted: [...(this.meta.deleted || []), { entry: recordOnly(entry), deletedAt: new Date().toISOString() }] });
       this.entries = this.entries.filter(item => item.id !== id);
+      if (this.current?.id === id || this.pendingRead?.id === id) this.releaseEntry();
       await this.finishDeletions(); await this.refreshNames(); return { cleanupPending: this.pendingDeleteCount > 0 };
     });
   }
@@ -607,9 +670,9 @@ class VaultStorage {
   retryDeletions() { return this.mutate(async () => { await this.finishDeletions(); await this.refreshNames(); return this.pendingDeleteCount; }); }
   async readPage(entry, index = -1) {
     validateEntry(entry, entry.id);
+    entry = await this.openEntry(entry.id);
     if (entry.schemaVersion >= 4) {
-      const original = await readFile(await this.textDirectory(entry), entry.content.originalFile);
-      assert(await digest(original) === entry.content.originalSha256, 'TXT 内容已变化，请重新读取文件夹。');
+      const original = entry.original;
       if (index === -1) return plainPreview(original);
       const pages = extractHtmlPages(original); assert(Number.isInteger(index) && index >= 0 && index < pages.length, '页面编号无效。'); return pages[index].html;
     }
@@ -996,7 +1059,7 @@ const SHELL = `
       </aside>
       <section class="list-pane" aria-label="收藏列表">
         <div class="list-heading"><h2 class="filter-name">全部收藏</h2><span class="result-count"></span></div>
-        <label class="search">${icon('search')}<input type="search" placeholder="搜索内容、标题或聊天" aria-label="搜索收藏" autocomplete="off"></label>
+        <label class="search">${icon('search')}<input type="search" placeholder="搜索标题、分类或来源" aria-label="搜索收藏" autocomplete="off"><button type="button" class="text-button search-content-button" data-action="search-content" title="点击后才逐条读取收藏正文">全文搜索</button></label><p class="search-status" role="status" hidden></p>
         <div class="items" role="list"></div>
       </section>
       <section class="reader" aria-label="收藏阅读区">
@@ -1051,6 +1114,7 @@ class VaultUI {
     this.memory = memory;
     this.category = '*';
     this.query = '';
+    this.bodyMatches = null; this.searchController = null; this.searchEpoch = 0; this.formEpoch = 0;
     this.selectedId = null;
     this.view = 'page';
     this.pageIndex = 0;
@@ -1096,6 +1160,7 @@ class VaultUI {
     };
     host.document.addEventListener('focusin', this.focusGuard, true);
     this.$('.search input').addEventListener('input', event => {
+      this.cancelContentSearch();
       this.query = event.target.value;
       this.renderList();
     });
@@ -1168,6 +1233,8 @@ class VaultUI {
     if (this.busy) return;
     this.setExpanded(false, false);
     this.$('.veil').hidden = true;
+    this.cancelContentSearch(); this.query = ''; this.$('.search input').value = '';
+    this.selectedId = null; this.storage.releaseEntry(); this.$('.surface').classList.remove('has-selection');
     this.$('.sheet-veil').hidden = true;
     this.clearContentEditor();
     this.$('.number-veil').hidden = true;
@@ -1215,6 +1282,7 @@ class VaultUI {
 
   async withBusy(action) {
     if (this.busy) return;
+    this.cancelContentSearch();
     this.busy = true;
     this.$('.surface').setAttribute('aria-busy', 'true');
     this.updateDisabled();
@@ -1246,7 +1314,7 @@ class VaultUI {
       if (this.selectedId === item.dataset.entry && this.$('.surface').classList.contains('has-selection')) return;
       this.selectedId = item.dataset.entry;
       this.view = 'page';
-      this.pageIndex = this.selected?.content.pages.length ? 0 : -1;
+      this.pageIndex = 0;
       this.$('.surface').classList.add('has-selection');
       // Keep list buttons mounted across the two clicks so native dblclick reaches the same target.
       this.root.querySelectorAll('[data-entry]').forEach(button => {
@@ -1258,11 +1326,15 @@ class VaultUI {
       return;
     }
     const category = event.target.closest('[data-category]');
-    if (category) { this.category = category.dataset.category; this.render(); return; }
+    if (category) { this.cancelContentSearch(); this.category = category.dataset.category; this.render(); return; }
     const button = event.target.closest('[data-action]');
     if (!button || button.disabled) return;
     const action = button.dataset.action;
-    if (action === 'open') { this.open(button); this.renderReader(); }
+    if (action === 'open') this.open(button);
+    if (action === 'search-content') {
+      if (this.searchController) { this.cancelContentSearch(); this.renderList(); }
+      else this.searchContent();
+    }
     if (action === 'close') this.close();
     if (action === 'connect') this.chooseDirectory(false);
     if (action === 'choose') this.chooseDirectory(true);
@@ -1320,13 +1392,14 @@ class VaultUI {
       this.readerKey = '';
       this.notice('旧内容已清理完成，只保留当前内容。');
     });
-    if (action === 'edit' && this.selected) this.showForm('edit', this.selected);
-    if (action === 'reload-page') { this.readerKey = ''; this.renderReader(); }
+    if (action === 'edit' && this.selected) this.openSavedForm('edit');
+    if (action === 'reload-page') { this.storage.releaseEntry(); this.readerKey = ''; this.renderReader(); }
     if (action === 'expand') this.setExpanded(true);
     if (action === 'restore-reader') this.setExpanded(false);
     if (action === 'back-list') {
       this.setExpanded(false, false);
       this.$('.surface').classList.remove('has-selection');
+      this.selectedId = null; this.storage.releaseEntry(); this.renderList();
       this.$('.search input').focus();
     }
   }
@@ -1358,6 +1431,7 @@ class VaultUI {
       if (!this.$('.sheet-veil').hidden) this.hideForm();
       else if (!this.$('.number-veil').hidden) this.$('.number-veil').hidden = true;
       else if (this.$('.surface').classList.contains('expanded')) this.setExpanded(false);
+      else if (this.searchController) { this.cancelContentSearch(); this.renderList(); }
       else this.close();
     }
     if (event.key === 'Tab') {
@@ -1380,9 +1454,44 @@ class VaultUI {
     catch (error) { this.showError(error); }
   }
 
-  openContentEditor() {
+  openContentEditor() { return this.openSavedForm('content'); }
+
+  async openSavedForm(mode) {
     if (this.busy || !this.visible || !this.selected || !this.$('.sheet-veil').hidden || !this.$('.number-veil').hidden) return;
-    this.showForm('content', this.selected);
+    const id = this.selectedId; const root = this.storage.directory; const epoch = ++this.formEpoch;
+    try {
+      const entry = await this.storage.openEntry(id);
+      if (!this.alive || !this.visible || epoch !== this.formEpoch || id !== this.selectedId || this.storage.directory !== root || this.busy) return;
+      this.showForm(mode, entry);
+    } catch (error) { if (epoch === this.formEpoch && error.name !== 'AbortError') this.showError(error); }
+  }
+
+  cancelContentSearch() {
+    this.searchEpoch++; this.searchController?.abort(); this.searchController = null; this.bodyMatches = null;
+    this.text('.search-content-button', '全文搜索'); this.$('.search-status').hidden = true;
+  }
+
+  async searchContent() {
+    if (this.busy || !this.storage.connected) return;
+    const query = this.query.trim(); if (!query) { this.notice('请先输入要搜索的关键词。'); return; }
+    this.cancelContentSearch();
+    const epoch = this.searchEpoch; const controller = new AbortController(); this.searchController = controller;
+    this.text('.search-content-button', '停止搜索'); this.$('.search-status').hidden = false;
+    this.text('.search-status', '正在搜索正文…');
+    try {
+      const result = await this.storage.searchContent(query, { categoryId: this.category, signal: controller.signal,
+        onProgress: progress => {
+          if (this.alive && epoch === this.searchEpoch) this.text('.search-status', `正在搜索正文 ${progress.scanned}/${progress.total}，找到 ${progress.found} 条`);
+        } });
+      if (!this.alive || epoch !== this.searchEpoch) return;
+      this.bodyMatches = new Set(result.ids);
+      this.text('.search-status', `全文搜索：找到 ${result.ids.length} 条${result.issues.length ? `，${result.issues.length} 条无法读取` : ''}`);
+      this.renderList();
+    } catch (error) {
+      if (epoch === this.searchEpoch && error.name !== 'AbortError') { this.text('.search-status', friendlyError(error)); this.showError(error); }
+    } finally {
+      if (epoch === this.searchEpoch) { this.searchController = null; this.text('.search-content-button', '全文搜索'); }
+    }
   }
 
   clearContentEditor() {
@@ -1391,7 +1500,7 @@ class VaultUI {
     this.originalEditText = '';
     this.expectedEditToken = null;
     this.editLibraryId = null;
-    if (this.mode === 'content') this.draft = null;
+    this.formEpoch++; this.draft = null; this.filteredDraft = null; this.text('.selection-preview', '');
   }
 
   showForm(mode, draft = null) {
@@ -1537,6 +1646,7 @@ class VaultUI {
         this.$('.surface').classList.add('has-selection');
         this.notice(result.duplicate ? '这份内容已经收藏，为你打开已有记录。' : '已保存到电脑文件夹。');
       }
+      this.clearContentEditor();
       this.query = '';
       this.$('.search input').value = '';
       this.readerKey = '';
@@ -1595,12 +1705,12 @@ class VaultUI {
   renderList() {
     const query = normalized(this.query);
     const entries = this.storage.entries.filter(entry => (this.category === '*' || entry.categoryId === this.category) &&
-      (!query || normalized([entry.title, entry.original, sourceLabel(entry.source), compactSource(entry.source).characterName].join('\n')).includes(query)));
+      (!query || (this.bodyMatches ? this.bodyMatches.has(entry.id) : this.storage.matchesMetadata(entry, query))));
     this.text('.result-count', `${entries.length} 条`);
     if (!entries.some(entry => entry.id === this.selectedId)) {
-      this.selectedId = entries[0]?.id || null;
-      this.pageIndex = this.selected?.content.pages.length ? 0 : -1;
-      this.readerKey = '';
+      this.selectedId = null; this.storage.releaseEntry();
+      this.$('.surface').classList.remove('has-selection');
+      this.pageIndex = 0; this.readerKey = '';
     }
     const list = this.$('.items');
     const scrollTop = list.scrollTop;
@@ -1626,10 +1736,8 @@ class VaultUI {
       const title = this.host.document.createElement('h3'); title.textContent = entry.title;
       const source = this.host.document.createElement('p'); source.className = 'item-source'; source.textContent = sourceLabel(entry.source);
       const excerpt = this.host.document.createElement('p'); excerpt.className = 'excerpt';
-      const plainText = entry.original.replace(/```[\s\S]*?```|~~~[\s\S]*?~~~/g, ' ')
-        .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>|<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, ' ')
-        .replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
-      excerpt.textContent = plainText && normalized(plainText) !== normalized(entry.title) ? plainText.slice(0, 100) : entry.content.pages.length ? `已保存 ${entry.content.pages.length} 个 HTML 页面，可在阅读区打开。` : plainText;
+      const categoryName = this.storage.meta?.categories.find(value => value.id === entry.categoryId)?.name || '分类已缺失';
+      excerpt.textContent = `${categoryName} · ${entry.content.pages.length ? `${entry.content.pages.length} 个 HTML 页面` : '文字收藏'}`;
       const footer = this.host.document.createElement('div'); footer.className = 'item-footer';
       const type = this.host.document.createElement('span'); type.className = entry.content.pages.length ? 'type-tag html-tag' : 'type-tag';
       type.textContent = entry.content.pages.length ? 'HTML 页面' : '文字';
@@ -1643,62 +1751,65 @@ class VaultUI {
 
   async renderReader() {
     if (!this.alive) return;
-    const entry = this.selected;
-    this.$('.reader-empty').hidden = Boolean(entry);
-    this.$('.reader-filled').hidden = !entry;
-    if (!entry) { this.setExpanded(false, false); this.readerToken++; this.$('.content').replaceChildren(); this.readerKey = ''; return; }
-    this.$('.cleanup-note').hidden = !entry.cleanup;
-    const key = `${entry.id}:${entry.updatedAt}:${entry.content.storageId || ''}:${this.view}:${this.pageIndex}`;
-    if (key === this.readerKey) return;
-    this.readerKey = key;
-    const token = ++this.readerToken;
-    this.previewEditToken = null;
-    this.text('.reader-title', entry.title);
-    this.text('.reader-category', this.storage.meta?.categories.find(category => category.id === entry.categoryId)?.name || '分类已缺失');
-    const source = compactSource(entry.source);
-    this.text('.reader-origin', `${source.chatId || '未取得聊天标识'} · ${source.characterName} · 楼层 #${source.messageId} · ${new Date(entry.savedAt).toLocaleString('zh-CN', { hour12: false })}`);
-    this.root.querySelectorAll('[data-view]').forEach(button => button.setAttribute('aria-selected', String(button.dataset.view === this.view)));
-    this.$('.page-tools').hidden = this.view !== 'page';
-    this.$('[data-action="reload-page"]').hidden = this.view !== 'page';
-    const content = this.$('.content');
-    content.setAttribute('aria-labelledby', `tv-tab-${this.view}`);
-    content.className = `content ${this.view}-view`;
-    content.replaceChildren();
-    this.$('.page-notes').hidden = true;
-    if (this.view === 'original') {
-      const pre = this.host.document.createElement('pre'); pre.textContent = entry.original; content.append(pre); return;
+    const metadata = this.selected;
+    this.$('.reader-empty').hidden = Boolean(metadata); this.$('.reader-filled').hidden = !metadata;
+    if (!metadata) {
+      this.setExpanded(false, false); this.readerToken++; this.previewEditToken = null;
+      this.storage.releaseEntry(); this.$('.content').replaceChildren(); this.readerKey = '';
+      if (this.storage.connected) {
+        this.text('.reader-empty h2', this.storage.entries.length ? '选择一条收藏开始阅读' : '这里还没有收藏');
+        this.text('.reader-empty p', this.storage.entries.length ? '从收藏列表打开一条，继续上次留下的片刻。' : '点击楼层旁的“收藏”，或上方的“收藏楼层”。');
+      }
+      return;
     }
-    const select = this.$('.page-select'); select.replaceChildren();
-    entry.content.pages.forEach((page, index) => {
-      const option = this.host.document.createElement('option'); option.value = String(index); option.textContent = page.label; select.append(option);
-    });
-    const snapshot = this.host.document.createElement('option'); snapshot.value = '-1'; snapshot.textContent = entry.schemaVersion >= 4 ? '文字预览' : '楼层显示快照'; select.append(snapshot);
-    if (!entry.content.pages[this.pageIndex]) this.pageIndex = -1;
-    select.value = String(this.pageIndex);
-    const loading = this.host.document.createElement('p'); loading.className = 'loading'; loading.textContent = '正在读取页面…'; content.append(loading);
+    if (!this.visible) return;
+    const keyFor = entry => `${entry.id}:${entry.updatedAt}:${entry.content.originalSha256}:${this.view}:${this.pageIndex}`;
+    if (keyFor(metadata) === this.readerKey) return;
+    this.readerKey = keyFor(metadata); const token = ++this.readerToken; const root = this.storage.directory;
+    this.previewEditToken = null;
+    this.text('.reader-title', metadata.title);
+    this.text('.reader-category', this.storage.meta?.categories.find(category => category.id === metadata.categoryId)?.name || '分类已缺失');
+    const source = compactSource(metadata.source);
+    this.text('.reader-origin', `${source.chatId || '未取得聊天标识'} · ${source.characterName} · 楼层 #${source.messageId} · ${new Date(metadata.savedAt).toLocaleString('zh-CN', { hour12: false })}`);
+    this.$('.cleanup-note').hidden = !metadata.cleanup;
+    this.root.querySelectorAll('[data-view]').forEach(button => button.setAttribute('aria-selected', String(button.dataset.view === this.view)));
+    this.$('.page-tools').hidden = this.view !== 'page'; this.$('[data-action="reload-page"]').hidden = this.view !== 'page';
+    const content = this.$('.content'); content.setAttribute('aria-labelledby', `tv-tab-${this.view}`); content.className = `content ${this.view}-view`;
+    content.replaceChildren(); this.$('.page-notes').hidden = true;
+    const loading = this.host.document.createElement('p'); loading.className = 'loading'; loading.textContent = '正在读取收藏…'; content.append(loading);
+    const active = () => this.alive && token === this.readerToken && this.visible && this.selectedId === metadata.id && this.storage.directory === root;
     try {
-      const html = await this.storage.readPage(entry, this.pageIndex);
-      if (!this.alive || token !== this.readerToken || !this.visible) return;
-      const frame = this.host.document.createElement('iframe');
-      frame.title = `${entry.title} — ${this.pageIndex === -1 ? '显示快照' : entry.content.pages[this.pageIndex].label}`;
-      frame.setAttribute('sandbox', 'allow-scripts');
-      frame.setAttribute('referrerpolicy', 'no-referrer');
+      const entry = await this.storage.openEntry(metadata.id); if (!active()) return;
+      if (this.view === 'original') {
+        const pre = this.host.document.createElement('pre'); pre.textContent = entry.original; content.replaceChildren(pre); this.readerKey = keyFor(entry); return;
+      }
+      const select = this.$('.page-select'); select.replaceChildren();
+      entry.content.pages.forEach((page, index) => {
+        const option = this.host.document.createElement('option'); option.value = String(index); option.textContent = page.label; select.append(option);
+      });
+      const snapshot = this.host.document.createElement('option'); snapshot.value = '-1'; snapshot.textContent = entry.schemaVersion >= 4 ? '文字预览' : '楼层显示快照'; select.append(snapshot);
+      if (!entry.content.pages[this.pageIndex]) this.pageIndex = -1;
+      select.value = String(this.pageIndex); this.readerKey = keyFor(entry);
+      const html = await this.storage.readPage(entry, this.pageIndex); if (!active()) return;
+      const frame = this.host.document.createElement('iframe'); frame.title = `${entry.title} — ${this.pageIndex === -1 ? '文字预览' : entry.content.pages[this.pageIndex].label}`;
+      frame.setAttribute('sandbox', 'allow-scripts'); frame.setAttribute('referrerpolicy', 'no-referrer');
       this.previewEditToken = this.host.window.crypto.randomUUID();
       frame.srcdoc = preparePreview(html, entry.source.origin || '', this.host.document, { token: this.previewEditToken, targetOrigin: this.host.window.location.origin });
       content.replaceChildren(frame);
       const notes = entry.content.warnings || [];
       if (notes.length) { this.text('.page-notes', notes.join(' ')); this.$('.page-notes').hidden = false; }
     } catch (error) {
-      if (token !== this.readerToken) return;
-      content.replaceChildren();
-      const message = this.host.document.createElement('p'); message.className = 'read-error';
-      message.textContent = `${friendlyError(error)} 原文仍可切换查看。`;
-      content.append(message);
+      if (!active() || error.name === 'AbortError') return;
+      content.replaceChildren(); const message = this.host.document.createElement('p'); message.className = 'read-error';
+      message.textContent = `${friendlyError(error)} 请检查文件后重新读取。`;
+      const retry = this.host.document.createElement('button'); retry.type = 'button'; retry.className = 'text-button'; retry.dataset.action = 'reload-page'; retry.textContent = '重试读取';
+      message.append(this.host.document.createElement('br'), retry); content.append(message);
     }
   }
 
   destroy() {
     this.alive = false;
+    this.cancelContentSearch(); this.storage.releaseEntry();
     this.readerToken++;
     this.host.document.removeEventListener('focusin', this.focusGuard, true);
     this.host.window.removeEventListener('message', this.previewMessage);
@@ -1755,5 +1866,5 @@ function onEnable() { startVault(); }
 function onDisable() { activeInstance?.destroy(); }
 function onDelete() { onDisable(); }
 
-configureVault(":host{--paper:#faf8f3;--white:#fffefa;--ink:#253b32;--muted:#778077;--line:#e5e6dd;--green:#274d3d;--green-dark:#1e3c31;--gold:#c6a776;--soft:#edf0e7;--danger:#a24439;font-family:Inter,\"PingFang SC\",\"Microsoft YaHei\",system-ui,sans-serif;font-size:14px;color:var(--ink);line-height:1.55;color-scheme:light}\n*{box-sizing:border-box} [hidden]{display:none!important} button,input,select{font:inherit} button{cursor:pointer} button:disabled{cursor:wait;opacity:.5} button{transition:background .14s,color .14s,border-color .14s} button,select{touch-action:manipulation} h1,h2,h3,p{margin:0} svg{width:19px;height:19px;flex:0 0 auto;vertical-align:middle} input,select{min-width:0;max-width:100%;color:var(--ink)} button:focus-visible,input:focus-visible,select:focus-visible,[tabindex]:focus-visible{outline:3px solid #b9a16e;outline-offset:3px} button{border:0} :host ::selection{background:#dce4cc;color:#203a2c}\n.launcher{position:fixed;right:25px;bottom:96px;pointer-events:auto;display:flex;align-items:center;gap:9px;min-height:45px;padding:10px 18px;background:var(--green-dark);color:#fffbee;border:1px solid #ffffff38;border-radius:14px;box-shadow:0 4px 22px #132b3438;font-size:14px;letter-spacing:.06em}.launcher:hover{background:#38644d}.launcher svg{width:22px;height:22px}\n.veil{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:24px;background:#11271f66;backdrop-filter:blur(7px);pointer-events:auto}.surface{position:relative;display:flex;flex-direction:column;width:min(1480px,96vw);height:min(890px,92dvh);min-height:300px;overflow:hidden;border:1px solid #fff8;border-radius:20px;background:var(--paper);box-shadow:0 20px 100px #0e211c55;animation:tv-enter .18s ease-out}.topbar{display:flex;align-items:center;justify-content:space-between;gap:18px;padding:22px 28px 20px;border-bottom:1px solid var(--line);flex:0 0 auto;background:var(--white)}.brand{display:flex;align-items:center;gap:13px;min-width:0}.brand-icon{display:grid;place-items:center;width:43px;height:47px;background:var(--green);color:#eee6cd;border-radius:10px}.brand-icon svg{width:27px;height:27px}.brand h1{font-family:\"Noto Serif SC\",\"Songti SC\",SimSun,serif;font-size:25px;letter-spacing:.13em;font-weight:600;line-height:1.25}.brand p{font-size:12px;color:var(--muted);margin-top:5px;letter-spacing:.02em}.top-actions{display:flex;gap:11px;align-items:center;flex-shrink:0}.icon-button{display:inline-flex;align-items:center;justify-content:center;background:transparent;color:#6b776d;width:36px;height:36px;border-radius:9px;flex:0 0 auto}.icon-button:hover{background:#e9ede5;color:var(--green-dark)}.soft{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid #dfe4d9;background:#edf0e8;padding:8px 13px;border-radius:9px;color:var(--green);font-weight:550}.soft:hover{background:#dfe7d8}.body{display:grid;grid-template-columns:207px 300px minmax(0,1fr);flex:1;min-height:0;overflow:hidden}.sidebar{display:flex;flex-direction:column;min-width:0;min-height:0;padding:26px 14px 17px;background:var(--green-dark);color:#f0efdc}.side-heading{display:flex;align-items:center;gap:9px;padding:0 14px 18px}.side-heading h2{font-size:13px;font-weight:500;letter-spacing:.08em;color:#d8dfd1}.count{display:inline-flex;align-items:center;justify-content:center;min-width:21px;height:21px;padding:0 5px;border-radius:7px;background:#ffffff13;color:#e1e7d7;font-size:11px}.categories{overflow:auto;min-height:64px;max-height:52%;scrollbar-width:thin}.category{width:100%;display:flex;align-items:center;gap:9px;padding:10px 12px;margin-bottom:4px;border-radius:8px;color:#bdcdbf;background:transparent;text-align:left;min-height:42px}.category svg{width:17px;height:17px}.category:hover{background:#ffffff0b;color:#fff9e9}.category.active{background:#f4f1dd1c;color:#f4e8c8;box-shadow:inset 2px 0 #c7ae7b}.category-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}.category-count{font-size:11px;color:#c4cebb}.add-category{display:flex;align-items:center;gap:9px;margin:6px 0 15px;padding:10px 12px;text-align:left;background:none;color:#bbcaba;font-size:12px}.add-category:hover{color:#fff3c8}.add-category svg{width:16px;height:16px}.folder-box{margin-top:auto;border-top:1px solid #ffffff1b;padding:22px 11px 0;color:#d4dfcd;min-width:0}.folder-icon{display:block;color:#cfb88b;margin-bottom:10px}.folder-icon svg{width:24px;height:24px}.folder-name{font-size:13px;font-weight:500;overflow-wrap:anywhere}.folder-status{font-size:11px;line-height:1.7;color:#a8bba9;margin-top:6px}.connect{width:100%;margin-top:15px;min-height:35px;padding:7px 8px;border:1px solid #819d7d66;border-radius:7px;background:#ffffff0c;color:#eef0df;font-size:12px}.connect:hover{background:#ffffff1a}.change-folder{display:block;margin:7px auto 0;padding:4px 8px;background:transparent;color:#b5c5b3;font-size:11px}.change-folder:hover{color:#fff0c5}.list-pane{display:flex;flex-direction:column;min-width:0;min-height:0;background:#f5f4ed;border-right:1px solid var(--line)}.list-heading{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:24px 21px 13px}.list-heading h2{font-size:16px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.result-count{font-size:11px;color:var(--muted);white-space:nowrap}.search{display:flex;gap:8px;align-items:center;background:var(--white);border:1px solid #e1e3d8;border-radius:9px;margin:0 17px 16px;padding:9px 11px;color:#8b9487}.search svg{width:16px;height:16px}.search input{border:0;background:transparent;outline:none!important;min-width:0;width:100%;font-size:12px}.search:focus-within{border-color:#8a9f7f;box-shadow:0 0 0 2px #a7b58a22}.search input::placeholder{color:#949a8e}.items{flex:1;overflow:auto;padding:0 11px 15px;scrollbar-width:thin;scrollbar-color:#c8cec0 transparent}.item{width:100%;display:block;border:1px solid transparent;padding:17px 14px 14px;margin-bottom:6px;border-radius:10px;background:transparent;color:var(--ink);text-align:left}.item:hover{background:#fffdf6}.item.selected{background:var(--white);border-color:#d4ddc9;box-shadow:0 2px 10px #2b4a3110}.item h3{font-size:14px;font-weight:600;line-height:1.6;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere}.item-source{color:#638167;font-size:11px;line-height:1.7;margin-top:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.excerpt{margin-top:9px;color:#8c9183;font-size:11px;line-height:1.85;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere}.item-footer{display:flex;justify-content:space-between;align-items:center;margin-top:15px;font-size:10px;color:#8b9385}.type-tag{color:#727d69;font-size:10px}.html-tag{color:#957c46}.html-tag:before{content:'◇';margin-right:4px}.list-empty{text-align:center;margin:48px 12px;color:#8b9487}.list-empty h3{font-size:13px;font-weight:500;color:#687662}.list-empty p{margin-top:9px;font-size:12px;line-height:1.8}.reader{min-width:0;min-height:0;position:relative;background:var(--white);overflow:hidden}.reader-empty{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:35px;text-align:center}.empty-illustration{position:relative;display:grid;place-items:center;width:106px;height:114px;border-radius:20px;background:#eff1e6;border:1px solid #e3e6d6;color:#8d9e7c;transform:rotate(-5deg);margin-bottom:35px}.empty-illustration:after{content:'';position:absolute;inset:9px -10px -9px 10px;border:1px solid #dde2d0;border-radius:20px;z-index:-1;transform:rotate(11deg)}.empty-illustration svg{width:40px;height:40px;stroke-width:1.1}.empty-illustration i{position:absolute;bottom:20px;width:30px;height:1px;background:#c3cdb5}.empty-illustration i:nth-child(2){bottom:15px;width:22px}.empty-illustration i:nth-child(3){bottom:10px;width:26px}.reader-empty h2{font-family:\"Noto Serif SC\",\"Songti SC\",SimSun,serif;font-size:23px;font-weight:500;color:#4f624c;letter-spacing:.04em}.reader-empty p{font-size:13px;line-height:2;color:#8a9383;margin-top:15px}.reader-empty .primary{margin-top:26px}.reader-filled{height:100%;min-height:0;display:flex;flex-direction:column}.reader-heading{padding:21px 30px 22px;flex:0 0 auto;border-bottom:1px solid #eeeee5}.reader-tools{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:15px;min-height:30px}.reader-category{font-size:11px;color:#818b70;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.reader-secondary{display:flex;gap:8px;align-items:center;margin-left:auto}.reader-secondary .icon-button{width:30px;height:30px}.reader-secondary svg{width:16px;height:16px}.reader-title{font-family:\"Noto Serif SC\",\"Songti SC\",SimSun,serif;font-weight:600;font-size:clamp(20px,2vw,28px);line-height:1.55;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden}.reader-origin{margin-top:11px;font-size:12px;color:#557b57;overflow-wrap:anywhere}.reader-date{margin-top:5px;font-size:11px;color:#8b9383;overflow-wrap:anywhere}.viewbar{display:flex;align-items:center;justify-content:space-between;padding:0 26px;border-bottom:1px solid var(--line);background:#fdfcf6;flex:0 0 auto;min-height:46px}.viewbar [role=tablist]{display:flex;gap:22px}.viewbar [role=tab]{font-size:12px;color:#8a9380;background:transparent;padding:13px 0 11px;border-bottom:2px solid transparent}.viewbar [role=tab][aria-selected=true]{color:var(--green);font-weight:600;border-color:#5e7e56}.viewbar [data-action=reload-page]{padding:4px 6px;color:#8c967f}.viewbar svg{width:15px;height:15px}.page-tools{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:10px 25px;background:#f7f7ef;border-bottom:1px solid #e8ebdf;color:#8a9380;font-size:11px;flex:0 0 auto}.page-tools label{display:flex;gap:8px;align-items:center;min-width:0}.page-tools select{max-width:240px;border:0;background:transparent;color:#5b7351;font-size:11px;outline-offset:2px;padding:2px 14px 2px 0}.content{flex:1;min-width:0;min-height:0;overflow:auto;background:var(--white)}.content iframe{display:block;border:0;background:#fff;width:100%;height:100%;min-height:150px;color-scheme:light}.original-view{padding:26px 30px}.content pre{font:13px/2 ui-monospace,SFMono-Regular,Consolas,\"Microsoft YaHei\",monospace;white-space:pre-wrap;overflow-wrap:anywhere;color:#48513e;margin:0}.source-view{padding:25px 30px}.source-view dl{display:grid;grid-template-columns:100px minmax(0,1fr);gap:0;margin:0;font-size:12px}.source-view dt,.source-view dd{margin:0;padding:12px 0;border-bottom:1px solid #eeeee5;overflow-wrap:anywhere}.source-view dt{color:#92987e}.source-view dd{color:#4b6548}.source-note{margin-top:25px;font-size:12px;line-height:1.9;color:#879078}.loading,.read-error{padding:28px;color:#879078;font-size:13px}.read-error{color:var(--danger)}.page-notes{padding:10px 23px;background:#f5f2e7;border-top:1px solid #e9e3ce;font-size:11px;line-height:1.7;color:#87764e;max-height:88px;overflow:auto;flex:0 0 auto}.statusbar{display:flex;align-items:center;gap:8px;min-height:35px;padding:8px 23px;background:#f2f3ea;border-top:1px solid #dfe4d5;font-size:11px;color:#78876b;flex:0 0 auto}.connection-dot{width:6px;height:6px;border-radius:50%;background:#acb39d;flex:0 0 auto}.connection-dot.connected{background:#73935d}.notice{min-width:0;overflow-wrap:anywhere}.issue-count{font-size:10px;margin-left:auto;color:#9c7946;max-width:35%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.is-error{color:var(--danger)}.text-button{display:inline-flex;align-items:center;justify-content:center;gap:5px;background:transparent;color:#6c805d;padding:6px 1px;font-size:12px}.text-button:hover{color:#2c543c}.text-button svg{width:15px;height:15px}.primary,.secondary{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:40px;padding:9px 19px;font-size:13px;border:1px solid transparent;border-radius:8px}.primary{background:var(--green);color:#fcf9eb}.primary:hover{background:#376348}.secondary{background:#f4f3eb;border-color:#dfe3d5;color:#778568}.secondary:hover{background:#e9ecdf}.sheet-veil,.number-veil{position:absolute;inset:0;z-index:4;display:flex;align-items:center;justify-content:center;background:#18352670;backdrop-filter:blur(3px);padding:24px}.sheet,.number-sheet{width:min(100%,510px);max-height:100%;overflow:auto;padding:27px 30px 23px;background:var(--white);border:1px solid #fff7;border-radius:17px;box-shadow:0 15px 60px #132d2f35;animation:tv-enter .16s ease-out}.sheet>header{display:flex;align-items:center;gap:12px;margin-bottom:22px}.sheet>header>.icon-button{margin-left:auto;align-self:flex-start}.sheet h2,.number-sheet h2{font-family:\"Noto Serif SC\",\"Songti SC\",SimSun,serif;font-size:23px;font-weight:600;letter-spacing:.04em}.sheet-intro{font-size:11px;color:#8a9482;margin-top:5px}.sheet-symbol{width:42px;height:46px;border:1px solid #e3e6d7;border-radius:11px;background:#f0f2e6;color:#879871;display:grid;place-items:center;flex:0 0 auto}.sheet-symbol svg{width:24px;height:24px;stroke-width:1.3}.draft-source{font-size:13px;color:#52764b;background:#edf0e5;border:1px solid #e3e7d8;padding:13px 15px 4px;border-radius:8px 8px 0 0;overflow-wrap:anywhere}.draft-summary{font-size:11px;color:#889579;background:#edf0e5;border:1px solid #e3e7d8;border-top:0;padding:3px 15px 12px;border-radius:0 0 8px 8px;margin-bottom:22px;overflow-wrap:anywhere}.field{display:flex;flex-direction:column;gap:8px;font-size:12px;font-weight:500;color:#65765a;margin-bottom:17px}.field input,.field select{width:100%;min-height:42px;padding:10px 12px;border:1px solid #dce2d1;border-radius:7px;background:#fffefa;color:#3b5437;font-size:13px;outline-offset:2px}.field input::placeholder{color:#a2a992}.category-fields{position:relative;margin-bottom:17px}.category-fields>.field:first-child{margin-bottom:3px}.new-category-toggle{margin-left:auto;display:flex;font-size:11px;padding:8px 0}.new-category-field{margin-top:7px;margin-bottom:10px}.sheet-folder{display:flex;align-items:center;justify-content:space-between;gap:8px;border-top:1px dashed #dfe5d4;border-bottom:1px dashed #dfe5d4;padding:10px 0;color:#859278;font-size:11px;overflow-wrap:anywhere}.sheet-folder-name{min-width:0}.sheet-folder button{white-space:nowrap;font-size:11px}.sheet>footer,.number-sheet footer{display:flex;justify-content:flex-end;gap:10px;padding-top:23px}.form-error,.floor-error{margin-top:13px;border-radius:7px;padding:10px 12px;color:var(--danger);background:#faf0e9;font-size:12px;line-height:1.8}.number-sheet{max-width:420px}.number-sheet>p{font-size:12px;color:#87927b;line-height:1.8;margin:12px 0 23px}.number-sheet .floor-input{font-size:16px}.back-list{display:none}\n@keyframes tv-enter{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}\n@media(min-width:1500px){.body{grid-template-columns:225px 320px minmax(0,1fr)}.reader-heading{padding-inline:38px}.topbar{padding-inline:30px}.sidebar{padding-inline:17px}}\n@media(max-width:1050px){.body{grid-template-columns:175px 250px minmax(0,1fr)}.sidebar{padding-inline:9px}.reader-heading{padding-inline:22px}.topbar{padding:17px 22px}.brand p{font-size:11px}.reader-title{font-size:21px}.viewbar{padding-inline:20px}.viewbar [role=tablist]{gap:15px}.page-tools{padding-inline:20px}.list-heading{padding-inline:17px}.search{margin-inline:12px}.item{padding:14px 11px}.items{padding-inline:7px}.brand h1{font-size:23px}}\n@media(max-width:820px){.veil{padding:12px}.surface{width:100%;height:94dvh;border-radius:15px}.body{grid-template-columns:175px minmax(0,1fr)}.reader{display:none}.has-selection .body{grid-template-columns:minmax(0,1fr)}.has-selection .sidebar,.has-selection .list-pane{display:none}.has-selection .reader{display:block}.back-list{display:inline-flex}.list-pane{border-right:0}.list-heading{padding:23px 25px 15px}.items{padding-inline:15px}.search{margin-inline:24px}.item{padding:20px}.excerpt{-webkit-line-clamp:2}.brand p{display:none}.topbar{padding:15px 19px}.brand-icon{width:36px;height:39px}.brand-icon svg{width:23px;height:23px}.brand h1{font-size:23px}.top-actions{gap:5px}.reader-heading{padding:15px 26px 22px}.reader-tools{margin-bottom:10px}.reader-title{font-size:25px}.folder-status{font-size:12px}.connect{min-height:40px}.statusbar{padding-inline:17px}.category{min-height:44px}}\n@media(max-width:480px){.veil{padding:0}.surface{height:100dvh;border-radius:0;border:0}.topbar{padding:13px 14px;gap:5px}.brand{gap:9px}.brand-icon{width:32px;height:36px;border-radius:8px}.brand h1{font-size:21px;letter-spacing:.08em}.soft{gap:3px;padding:8px;font-size:12px;min-height:36px}.top-actions{gap:2px}.top-actions .icon-button{width:32px}.body{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}.sidebar{display:grid;grid-template-columns:minmax(0,1fr) auto;padding:10px 14px;gap:4px;max-height:145px}.side-heading{display:none}.categories{display:flex;gap:5px;max-height:none;min-height:44px;overflow-x:auto;scrollbar-width:none}.category{width:auto;min-width:100px;padding:8px 10px;margin:0;font-size:12px}.category.active{box-shadow:inset 0 -2px #c7ae7b}.category-name{max-width:90px}.category-count{margin-left:1px}.category>span:first-child{display:none}.add-category{margin:0;padding:10px 3px;font-size:11px;white-space:nowrap}.folder-box{grid-column:1/-1;display:flex;align-items:center;gap:10px;padding:8px 0 0;margin:0;border-top-color:#ffffff14}.folder-icon,.folder-status,.change-folder{display:none}.folder-name{flex:1;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.connect{width:auto;padding:5px 11px;min-height:32px;margin:0;font-size:11px}.list-heading{padding:18px 20px 12px}.search{margin:0 20px 14px}.search input{font-size:13px}.items{padding-inline:10px}.item{padding:16px 14px;margin-bottom:5px}.item h3{font-size:15px}.item-source,.excerpt{font-size:12px}.has-selection .body{grid-template-rows:minmax(0,1fr)}.reader-heading{padding:12px 20px 18px}.reader-title{font-size:24px}.reader-date{font-size:11px}.reader-origin{font-size:12px}.viewbar{padding-inline:20px}.viewbar [role=tab]{font-size:13px}.content pre{font-size:13px}.original-view,.source-view{padding:22px 20px}.source-view dl{grid-template-columns:88px minmax(0,1fr)}.source-view dt,.source-view dd{font-size:12px}.page-tools{padding-inline:20px}.statusbar{font-size:10px;min-height:33px;padding:7px 14px;align-items:flex-start}.connection-dot{margin-top:5px}.issue-count{display:none}.sheet-veil,.number-veil{padding:14px}.sheet,.number-sheet{padding:23px 20px 20px;border-radius:14px}.sheet h2{font-size:22px}.sheet-intro{font-size:11px}.sheet>header{gap:9px}.sheet-symbol{width:34px;height:40px}.sheet-folder{align-items:flex-start}.sheet-folder button{font-size:11px}.reader-empty{padding:25px}.reader-empty h2{font-size:21px}.reader-empty p{font-size:12px}.launcher{right:16px;bottom:85px}}\n@media(max-height:550px){.surface{height:98dvh}.veil{padding:6px}.topbar{padding-block:10px}.brand p{display:none}.sidebar{padding-top:16px}.folder-box{padding-top:12px}.folder-icon,.folder-status{display:none}.reader-heading{padding-top:9px;padding-bottom:11px}.reader-tools{margin-bottom:5px}.reader-date{margin-top:2px}.reader-title{-webkit-line-clamp:2;font-size:20px}.sheet-veil,.number-veil{padding:9px}.sheet{padding:18px 22px}.sheet>header{margin-bottom:12px}.draft-summary{margin-bottom:12px}.field{margin-bottom:11px}.sheet>footer{padding-top:14px}}\n@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}\n\n.sheet{padding-bottom:0}.sheet>footer{position:sticky;bottom:0;z-index:1;padding:16px 0 20px;margin-top:12px;background:var(--white);border-top:1px solid var(--line)}.selection-fields{margin:18px 0;padding:16px;background:#f1f3e9;border:1px solid #dce2cf;border-radius:10px;min-width:0}.selection-heading{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}.selection-heading h3{margin:0;font-size:13px;color:#476041}.selection-heading span,.selection-help{font-size:11px;color:#76806b}.selection-inputs{display:grid;grid-template-columns:1fr 1fr;gap:12px}.selection-inputs .field{margin:12px 0 0}.selection-help{line-height:1.7;margin:10px 0}.selection-status{font-size:12px;color:#5a704b;margin:10px 0}.selection-status.invalid{color:#a34b3e}.selection-preview{max-height:125px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#fffef7;border:1px solid #e0e3d5;border-radius:6px;padding:12px;margin:0;font:12px/1.75 ui-monospace,Consolas,monospace;color:#56634d;min-width:0}.selection-inputs input{font-family:ui-monospace,Consolas,monospace}.selection-fields[hidden]{display:none}@media(max-width:560px){.selection-inputs{grid-template-columns:1fr;gap:0}.selection-fields{padding:12px}.selection-preview{max-height:100px}}\n\n.content-editor{width:min(100%,850px)}.editor-fields{min-width:0}.editor-help{font-size:12px;line-height:1.9;color:#7c856e;margin:0 0 14px;padding:12px 14px;background:#f1f3e9;border:1px solid #e0e5d5;border-radius:8px}.field textarea{width:100%;min-width:0;min-height:260px;height:38dvh;resize:vertical;padding:15px;border:1px solid #ccd7c0;border-radius:8px;background:#fffefa;color:#3b5437;font:13px/1.85 ui-monospace,Consolas,\"Microsoft YaHei\",monospace;tab-size:2;outline-offset:2px;white-space:pre-wrap;overflow-wrap:anywhere}.editor-state{font-size:12px;color:#7a876e;margin:0 0 12px}.cleanup-note{display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:11px;color:#9a6b36;margin-top:10px}.reader-title{cursor:text}.reader-secondary{flex-wrap:wrap;justify-content:flex-end}.editor-fields[hidden],.cleanup-note[hidden]{display:none}@media(max-width:480px){.field textarea{min-height:220px;font-size:12px;height:34dvh}.content-editor .draft-summary{margin-bottom:15px}.editor-help{font-size:11px}.reader-secondary{gap:9px}.reader-tools{gap:8px;flex-wrap:wrap}}\n\n.expanded .reader-heading,.expanded .viewbar,.expanded .page-tools,.expanded .page-notes{display:none}.restore-reader{position:absolute;top:12px;right:12px;z-index:2;display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:34px;padding:7px 12px;border:1px solid #ced9c5;border-radius:9px;background:#fffef7ed;color:var(--green-dark);font-size:12px;box-shadow:0 3px 15px #1c38221a}.restore-reader[hidden]{display:none}.restore-reader svg{width:15px;height:15px}.restore-reader:hover{background:#fffef7;box-shadow:0 4px 17px #1c38222b}.expanded .content{min-height:0;flex:1}.expanded .original-view,.expanded .source-view{padding:24px 30px}@media(max-width:480px){.restore-reader{top:10px;right:10px}.expanded .original-view,.expanded .source-view{padding:20px}}\n\n.file-hint{font-size:11px;font-weight:400;line-height:1.7;color:#879078;overflow-wrap:anywhere}\n\n.reader-title-row{display:flex;align-items:baseline;gap:8px 16px;flex-wrap:wrap}.reader-title-row .reader-title{flex:0 1 auto}.reader-title-row .reader-origin{font-size:11px;line-height:1.8;color:#879078;margin:0;flex:1 1 220px}.danger-button{color:#a05d51}.danger-button:hover{color:#973f34}.reader-secondary{gap:9px}\n");
+configureVault(":host{--paper:#faf8f3;--white:#fffefa;--ink:#253b32;--muted:#778077;--line:#e5e6dd;--green:#274d3d;--green-dark:#1e3c31;--gold:#c6a776;--soft:#edf0e7;--danger:#a24439;font-family:Inter,\"PingFang SC\",\"Microsoft YaHei\",system-ui,sans-serif;font-size:14px;color:var(--ink);line-height:1.55;color-scheme:light}\n*{box-sizing:border-box} [hidden]{display:none!important} button,input,select{font:inherit} button{cursor:pointer} button:disabled{cursor:wait;opacity:.5} button{transition:background .14s,color .14s,border-color .14s} button,select{touch-action:manipulation} h1,h2,h3,p{margin:0} svg{width:19px;height:19px;flex:0 0 auto;vertical-align:middle} input,select{min-width:0;max-width:100%;color:var(--ink)} button:focus-visible,input:focus-visible,select:focus-visible,[tabindex]:focus-visible{outline:3px solid #b9a16e;outline-offset:3px} button{border:0} :host ::selection{background:#dce4cc;color:#203a2c}\n.launcher{position:fixed;right:25px;bottom:96px;pointer-events:auto;display:flex;align-items:center;gap:9px;min-height:45px;padding:10px 18px;background:var(--green-dark);color:#fffbee;border:1px solid #ffffff38;border-radius:14px;box-shadow:0 4px 22px #132b3438;font-size:14px;letter-spacing:.06em}.launcher:hover{background:#38644d}.launcher svg{width:22px;height:22px}\n.veil{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:24px;background:#11271f66;backdrop-filter:blur(7px);pointer-events:auto}.surface{position:relative;display:flex;flex-direction:column;width:min(1480px,96vw);height:min(890px,92dvh);min-height:300px;overflow:hidden;border:1px solid #fff8;border-radius:20px;background:var(--paper);box-shadow:0 20px 100px #0e211c55;animation:tv-enter .18s ease-out}.topbar{display:flex;align-items:center;justify-content:space-between;gap:18px;padding:22px 28px 20px;border-bottom:1px solid var(--line);flex:0 0 auto;background:var(--white)}.brand{display:flex;align-items:center;gap:13px;min-width:0}.brand-icon{display:grid;place-items:center;width:43px;height:47px;background:var(--green);color:#eee6cd;border-radius:10px}.brand-icon svg{width:27px;height:27px}.brand h1{font-family:\"Noto Serif SC\",\"Songti SC\",SimSun,serif;font-size:25px;letter-spacing:.13em;font-weight:600;line-height:1.25}.brand p{font-size:12px;color:var(--muted);margin-top:5px;letter-spacing:.02em}.top-actions{display:flex;gap:11px;align-items:center;flex-shrink:0}.icon-button{display:inline-flex;align-items:center;justify-content:center;background:transparent;color:#6b776d;width:36px;height:36px;border-radius:9px;flex:0 0 auto}.icon-button:hover{background:#e9ede5;color:var(--green-dark)}.soft{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid #dfe4d9;background:#edf0e8;padding:8px 13px;border-radius:9px;color:var(--green);font-weight:550}.soft:hover{background:#dfe7d8}.body{display:grid;grid-template-columns:207px 300px minmax(0,1fr);flex:1;min-height:0;overflow:hidden}.sidebar{display:flex;flex-direction:column;min-width:0;min-height:0;padding:26px 14px 17px;background:var(--green-dark);color:#f0efdc}.side-heading{display:flex;align-items:center;gap:9px;padding:0 14px 18px}.side-heading h2{font-size:13px;font-weight:500;letter-spacing:.08em;color:#d8dfd1}.count{display:inline-flex;align-items:center;justify-content:center;min-width:21px;height:21px;padding:0 5px;border-radius:7px;background:#ffffff13;color:#e1e7d7;font-size:11px}.categories{overflow:auto;min-height:64px;max-height:52%;scrollbar-width:thin}.category{width:100%;display:flex;align-items:center;gap:9px;padding:10px 12px;margin-bottom:4px;border-radius:8px;color:#bdcdbf;background:transparent;text-align:left;min-height:42px}.category svg{width:17px;height:17px}.category:hover{background:#ffffff0b;color:#fff9e9}.category.active{background:#f4f1dd1c;color:#f4e8c8;box-shadow:inset 2px 0 #c7ae7b}.category-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}.category-count{font-size:11px;color:#c4cebb}.add-category{display:flex;align-items:center;gap:9px;margin:6px 0 15px;padding:10px 12px;text-align:left;background:none;color:#bbcaba;font-size:12px}.add-category:hover{color:#fff3c8}.add-category svg{width:16px;height:16px}.folder-box{margin-top:auto;border-top:1px solid #ffffff1b;padding:22px 11px 0;color:#d4dfcd;min-width:0}.folder-icon{display:block;color:#cfb88b;margin-bottom:10px}.folder-icon svg{width:24px;height:24px}.folder-name{font-size:13px;font-weight:500;overflow-wrap:anywhere}.folder-status{font-size:11px;line-height:1.7;color:#a8bba9;margin-top:6px}.connect{width:100%;margin-top:15px;min-height:35px;padding:7px 8px;border:1px solid #819d7d66;border-radius:7px;background:#ffffff0c;color:#eef0df;font-size:12px}.connect:hover{background:#ffffff1a}.change-folder{display:block;margin:7px auto 0;padding:4px 8px;background:transparent;color:#b5c5b3;font-size:11px}.change-folder:hover{color:#fff0c5}.list-pane{display:flex;flex-direction:column;min-width:0;min-height:0;background:#f5f4ed;border-right:1px solid var(--line)}.list-heading{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:24px 21px 13px}.list-heading h2{font-size:16px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.result-count{font-size:11px;color:var(--muted);white-space:nowrap}.search{display:flex;gap:8px;align-items:center;background:var(--white);border:1px solid #e1e3d8;border-radius:9px;margin:0 17px 16px;padding:9px 11px;color:#8b9487}.search svg{width:16px;height:16px}.search input{border:0;background:transparent;outline:none!important;min-width:0;width:100%;font-size:12px}.search:focus-within{border-color:#8a9f7f;box-shadow:0 0 0 2px #a7b58a22}.search input::placeholder{color:#949a8e}.items{flex:1;overflow:auto;padding:0 11px 15px;scrollbar-width:thin;scrollbar-color:#c8cec0 transparent}.item{width:100%;display:block;border:1px solid transparent;padding:17px 14px 14px;margin-bottom:6px;border-radius:10px;background:transparent;color:var(--ink);text-align:left}.item:hover{background:#fffdf6}.item.selected{background:var(--white);border-color:#d4ddc9;box-shadow:0 2px 10px #2b4a3110}.item h3{font-size:14px;font-weight:600;line-height:1.6;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere}.item-source{color:#638167;font-size:11px;line-height:1.7;margin-top:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.excerpt{margin-top:9px;color:#8c9183;font-size:11px;line-height:1.85;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere}.item-footer{display:flex;justify-content:space-between;align-items:center;margin-top:15px;font-size:10px;color:#8b9385}.type-tag{color:#727d69;font-size:10px}.html-tag{color:#957c46}.html-tag:before{content:'◇';margin-right:4px}.list-empty{text-align:center;margin:48px 12px;color:#8b9487}.list-empty h3{font-size:13px;font-weight:500;color:#687662}.list-empty p{margin-top:9px;font-size:12px;line-height:1.8}.reader{min-width:0;min-height:0;position:relative;background:var(--white);overflow:hidden}.reader-empty{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:35px;text-align:center}.empty-illustration{position:relative;display:grid;place-items:center;width:106px;height:114px;border-radius:20px;background:#eff1e6;border:1px solid #e3e6d6;color:#8d9e7c;transform:rotate(-5deg);margin-bottom:35px}.empty-illustration:after{content:'';position:absolute;inset:9px -10px -9px 10px;border:1px solid #dde2d0;border-radius:20px;z-index:-1;transform:rotate(11deg)}.empty-illustration svg{width:40px;height:40px;stroke-width:1.1}.empty-illustration i{position:absolute;bottom:20px;width:30px;height:1px;background:#c3cdb5}.empty-illustration i:nth-child(2){bottom:15px;width:22px}.empty-illustration i:nth-child(3){bottom:10px;width:26px}.reader-empty h2{font-family:\"Noto Serif SC\",\"Songti SC\",SimSun,serif;font-size:23px;font-weight:500;color:#4f624c;letter-spacing:.04em}.reader-empty p{font-size:13px;line-height:2;color:#8a9383;margin-top:15px}.reader-empty .primary{margin-top:26px}.reader-filled{height:100%;min-height:0;display:flex;flex-direction:column}.reader-heading{padding:21px 30px 22px;flex:0 0 auto;border-bottom:1px solid #eeeee5}.reader-tools{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:15px;min-height:30px}.reader-category{font-size:11px;color:#818b70;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.reader-secondary{display:flex;gap:8px;align-items:center;margin-left:auto}.reader-secondary .icon-button{width:30px;height:30px}.reader-secondary svg{width:16px;height:16px}.reader-title{font-family:\"Noto Serif SC\",\"Songti SC\",SimSun,serif;font-weight:600;font-size:clamp(20px,2vw,28px);line-height:1.55;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden}.reader-origin{margin-top:11px;font-size:12px;color:#557b57;overflow-wrap:anywhere}.reader-date{margin-top:5px;font-size:11px;color:#8b9383;overflow-wrap:anywhere}.viewbar{display:flex;align-items:center;justify-content:space-between;padding:0 26px;border-bottom:1px solid var(--line);background:#fdfcf6;flex:0 0 auto;min-height:46px}.viewbar [role=tablist]{display:flex;gap:22px}.viewbar [role=tab]{font-size:12px;color:#8a9380;background:transparent;padding:13px 0 11px;border-bottom:2px solid transparent}.viewbar [role=tab][aria-selected=true]{color:var(--green);font-weight:600;border-color:#5e7e56}.viewbar [data-action=reload-page]{padding:4px 6px;color:#8c967f}.viewbar svg{width:15px;height:15px}.page-tools{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:10px 25px;background:#f7f7ef;border-bottom:1px solid #e8ebdf;color:#8a9380;font-size:11px;flex:0 0 auto}.page-tools label{display:flex;gap:8px;align-items:center;min-width:0}.page-tools select{max-width:240px;border:0;background:transparent;color:#5b7351;font-size:11px;outline-offset:2px;padding:2px 14px 2px 0}.content{flex:1;min-width:0;min-height:0;overflow:auto;background:var(--white)}.content iframe{display:block;border:0;background:#fff;width:100%;height:100%;min-height:150px;color-scheme:light}.original-view{padding:26px 30px}.content pre{font:13px/2 ui-monospace,SFMono-Regular,Consolas,\"Microsoft YaHei\",monospace;white-space:pre-wrap;overflow-wrap:anywhere;color:#48513e;margin:0}.source-view{padding:25px 30px}.source-view dl{display:grid;grid-template-columns:100px minmax(0,1fr);gap:0;margin:0;font-size:12px}.source-view dt,.source-view dd{margin:0;padding:12px 0;border-bottom:1px solid #eeeee5;overflow-wrap:anywhere}.source-view dt{color:#92987e}.source-view dd{color:#4b6548}.source-note{margin-top:25px;font-size:12px;line-height:1.9;color:#879078}.loading,.read-error{padding:28px;color:#879078;font-size:13px}.read-error{color:var(--danger)}.page-notes{padding:10px 23px;background:#f5f2e7;border-top:1px solid #e9e3ce;font-size:11px;line-height:1.7;color:#87764e;max-height:88px;overflow:auto;flex:0 0 auto}.statusbar{display:flex;align-items:center;gap:8px;min-height:35px;padding:8px 23px;background:#f2f3ea;border-top:1px solid #dfe4d5;font-size:11px;color:#78876b;flex:0 0 auto}.connection-dot{width:6px;height:6px;border-radius:50%;background:#acb39d;flex:0 0 auto}.connection-dot.connected{background:#73935d}.notice{min-width:0;overflow-wrap:anywhere}.issue-count{font-size:10px;margin-left:auto;color:#9c7946;max-width:35%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.is-error{color:var(--danger)}.text-button{display:inline-flex;align-items:center;justify-content:center;gap:5px;background:transparent;color:#6c805d;padding:6px 1px;font-size:12px}.text-button:hover{color:#2c543c}.text-button svg{width:15px;height:15px}.primary,.secondary{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:40px;padding:9px 19px;font-size:13px;border:1px solid transparent;border-radius:8px}.primary{background:var(--green);color:#fcf9eb}.primary:hover{background:#376348}.secondary{background:#f4f3eb;border-color:#dfe3d5;color:#778568}.secondary:hover{background:#e9ecdf}.sheet-veil,.number-veil{position:absolute;inset:0;z-index:4;display:flex;align-items:center;justify-content:center;background:#18352670;backdrop-filter:blur(3px);padding:24px}.sheet,.number-sheet{width:min(100%,510px);max-height:100%;overflow:auto;padding:27px 30px 23px;background:var(--white);border:1px solid #fff7;border-radius:17px;box-shadow:0 15px 60px #132d2f35;animation:tv-enter .16s ease-out}.sheet>header{display:flex;align-items:center;gap:12px;margin-bottom:22px}.sheet>header>.icon-button{margin-left:auto;align-self:flex-start}.sheet h2,.number-sheet h2{font-family:\"Noto Serif SC\",\"Songti SC\",SimSun,serif;font-size:23px;font-weight:600;letter-spacing:.04em}.sheet-intro{font-size:11px;color:#8a9482;margin-top:5px}.sheet-symbol{width:42px;height:46px;border:1px solid #e3e6d7;border-radius:11px;background:#f0f2e6;color:#879871;display:grid;place-items:center;flex:0 0 auto}.sheet-symbol svg{width:24px;height:24px;stroke-width:1.3}.draft-source{font-size:13px;color:#52764b;background:#edf0e5;border:1px solid #e3e7d8;padding:13px 15px 4px;border-radius:8px 8px 0 0;overflow-wrap:anywhere}.draft-summary{font-size:11px;color:#889579;background:#edf0e5;border:1px solid #e3e7d8;border-top:0;padding:3px 15px 12px;border-radius:0 0 8px 8px;margin-bottom:22px;overflow-wrap:anywhere}.field{display:flex;flex-direction:column;gap:8px;font-size:12px;font-weight:500;color:#65765a;margin-bottom:17px}.field input,.field select{width:100%;min-height:42px;padding:10px 12px;border:1px solid #dce2d1;border-radius:7px;background:#fffefa;color:#3b5437;font-size:13px;outline-offset:2px}.field input::placeholder{color:#a2a992}.category-fields{position:relative;margin-bottom:17px}.category-fields>.field:first-child{margin-bottom:3px}.new-category-toggle{margin-left:auto;display:flex;font-size:11px;padding:8px 0}.new-category-field{margin-top:7px;margin-bottom:10px}.sheet-folder{display:flex;align-items:center;justify-content:space-between;gap:8px;border-top:1px dashed #dfe5d4;border-bottom:1px dashed #dfe5d4;padding:10px 0;color:#859278;font-size:11px;overflow-wrap:anywhere}.sheet-folder-name{min-width:0}.sheet-folder button{white-space:nowrap;font-size:11px}.sheet>footer,.number-sheet footer{display:flex;justify-content:flex-end;gap:10px;padding-top:23px}.form-error,.floor-error{margin-top:13px;border-radius:7px;padding:10px 12px;color:var(--danger);background:#faf0e9;font-size:12px;line-height:1.8}.number-sheet{max-width:420px}.number-sheet>p{font-size:12px;color:#87927b;line-height:1.8;margin:12px 0 23px}.number-sheet .floor-input{font-size:16px}.back-list{display:none}\n@keyframes tv-enter{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}\n@media(min-width:1500px){.body{grid-template-columns:225px 320px minmax(0,1fr)}.reader-heading{padding-inline:38px}.topbar{padding-inline:30px}.sidebar{padding-inline:17px}}\n@media(max-width:1050px){.body{grid-template-columns:175px 250px minmax(0,1fr)}.sidebar{padding-inline:9px}.reader-heading{padding-inline:22px}.topbar{padding:17px 22px}.brand p{font-size:11px}.reader-title{font-size:21px}.viewbar{padding-inline:20px}.viewbar [role=tablist]{gap:15px}.page-tools{padding-inline:20px}.list-heading{padding-inline:17px}.search{margin-inline:12px}.item{padding:14px 11px}.items{padding-inline:7px}.brand h1{font-size:23px}}\n@media(max-width:820px){.veil{padding:12px}.surface{width:100%;height:94dvh;border-radius:15px}.body{grid-template-columns:175px minmax(0,1fr)}.reader{display:none}.has-selection .body{grid-template-columns:minmax(0,1fr)}.has-selection .sidebar,.has-selection .list-pane{display:none}.has-selection .reader{display:block}.back-list{display:inline-flex}.list-pane{border-right:0}.list-heading{padding:23px 25px 15px}.items{padding-inline:15px}.search{margin-inline:24px}.item{padding:20px}.excerpt{-webkit-line-clamp:2}.brand p{display:none}.topbar{padding:15px 19px}.brand-icon{width:36px;height:39px}.brand-icon svg{width:23px;height:23px}.brand h1{font-size:23px}.top-actions{gap:5px}.reader-heading{padding:15px 26px 22px}.reader-tools{margin-bottom:10px}.reader-title{font-size:25px}.folder-status{font-size:12px}.connect{min-height:40px}.statusbar{padding-inline:17px}.category{min-height:44px}}\n@media(max-width:480px){.veil{padding:0}.surface{height:100dvh;border-radius:0;border:0}.topbar{padding:13px 14px;gap:5px}.brand{gap:9px}.brand-icon{width:32px;height:36px;border-radius:8px}.brand h1{font-size:21px;letter-spacing:.08em}.soft{gap:3px;padding:8px;font-size:12px;min-height:36px}.top-actions{gap:2px}.top-actions .icon-button{width:32px}.body{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}.sidebar{display:grid;grid-template-columns:minmax(0,1fr) auto;padding:10px 14px;gap:4px;max-height:145px}.side-heading{display:none}.categories{display:flex;gap:5px;max-height:none;min-height:44px;overflow-x:auto;scrollbar-width:none}.category{width:auto;min-width:100px;padding:8px 10px;margin:0;font-size:12px}.category.active{box-shadow:inset 0 -2px #c7ae7b}.category-name{max-width:90px}.category-count{margin-left:1px}.category>span:first-child{display:none}.add-category{margin:0;padding:10px 3px;font-size:11px;white-space:nowrap}.folder-box{grid-column:1/-1;display:flex;align-items:center;gap:10px;padding:8px 0 0;margin:0;border-top-color:#ffffff14}.folder-icon,.folder-status,.change-folder{display:none}.folder-name{flex:1;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.connect{width:auto;padding:5px 11px;min-height:32px;margin:0;font-size:11px}.list-heading{padding:18px 20px 12px}.search{margin:0 20px 14px}.search input{font-size:13px}.items{padding-inline:10px}.item{padding:16px 14px;margin-bottom:5px}.item h3{font-size:15px}.item-source,.excerpt{font-size:12px}.has-selection .body{grid-template-rows:minmax(0,1fr)}.reader-heading{padding:12px 20px 18px}.reader-title{font-size:24px}.reader-date{font-size:11px}.reader-origin{font-size:12px}.viewbar{padding-inline:20px}.viewbar [role=tab]{font-size:13px}.content pre{font-size:13px}.original-view,.source-view{padding:22px 20px}.source-view dl{grid-template-columns:88px minmax(0,1fr)}.source-view dt,.source-view dd{font-size:12px}.page-tools{padding-inline:20px}.statusbar{font-size:10px;min-height:33px;padding:7px 14px;align-items:flex-start}.connection-dot{margin-top:5px}.issue-count{display:none}.sheet-veil,.number-veil{padding:14px}.sheet,.number-sheet{padding:23px 20px 20px;border-radius:14px}.sheet h2{font-size:22px}.sheet-intro{font-size:11px}.sheet>header{gap:9px}.sheet-symbol{width:34px;height:40px}.sheet-folder{align-items:flex-start}.sheet-folder button{font-size:11px}.reader-empty{padding:25px}.reader-empty h2{font-size:21px}.reader-empty p{font-size:12px}.launcher{right:16px;bottom:85px}}\n@media(max-height:550px){.surface{height:98dvh}.veil{padding:6px}.topbar{padding-block:10px}.brand p{display:none}.sidebar{padding-top:16px}.folder-box{padding-top:12px}.folder-icon,.folder-status{display:none}.reader-heading{padding-top:9px;padding-bottom:11px}.reader-tools{margin-bottom:5px}.reader-date{margin-top:2px}.reader-title{-webkit-line-clamp:2;font-size:20px}.sheet-veil,.number-veil{padding:9px}.sheet{padding:18px 22px}.sheet>header{margin-bottom:12px}.draft-summary{margin-bottom:12px}.field{margin-bottom:11px}.sheet>footer{padding-top:14px}}\n@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}\n\n.sheet{padding-bottom:0}.sheet>footer{position:sticky;bottom:0;z-index:1;padding:16px 0 20px;margin-top:12px;background:var(--white);border-top:1px solid var(--line)}.selection-fields{margin:18px 0;padding:16px;background:#f1f3e9;border:1px solid #dce2cf;border-radius:10px;min-width:0}.selection-heading{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}.selection-heading h3{margin:0;font-size:13px;color:#476041}.selection-heading span,.selection-help{font-size:11px;color:#76806b}.selection-inputs{display:grid;grid-template-columns:1fr 1fr;gap:12px}.selection-inputs .field{margin:12px 0 0}.selection-help{line-height:1.7;margin:10px 0}.selection-status{font-size:12px;color:#5a704b;margin:10px 0}.selection-status.invalid{color:#a34b3e}.selection-preview{max-height:125px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#fffef7;border:1px solid #e0e3d5;border-radius:6px;padding:12px;margin:0;font:12px/1.75 ui-monospace,Consolas,monospace;color:#56634d;min-width:0}.selection-inputs input{font-family:ui-monospace,Consolas,monospace}.selection-fields[hidden]{display:none}@media(max-width:560px){.selection-inputs{grid-template-columns:1fr;gap:0}.selection-fields{padding:12px}.selection-preview{max-height:100px}}\n\n.content-editor{width:min(100%,850px)}.editor-fields{min-width:0}.editor-help{font-size:12px;line-height:1.9;color:#7c856e;margin:0 0 14px;padding:12px 14px;background:#f1f3e9;border:1px solid #e0e5d5;border-radius:8px}.field textarea{width:100%;min-width:0;min-height:260px;height:38dvh;resize:vertical;padding:15px;border:1px solid #ccd7c0;border-radius:8px;background:#fffefa;color:#3b5437;font:13px/1.85 ui-monospace,Consolas,\"Microsoft YaHei\",monospace;tab-size:2;outline-offset:2px;white-space:pre-wrap;overflow-wrap:anywhere}.editor-state{font-size:12px;color:#7a876e;margin:0 0 12px}.cleanup-note{display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:11px;color:#9a6b36;margin-top:10px}.reader-title{cursor:text}.reader-secondary{flex-wrap:wrap;justify-content:flex-end}.editor-fields[hidden],.cleanup-note[hidden]{display:none}@media(max-width:480px){.field textarea{min-height:220px;font-size:12px;height:34dvh}.content-editor .draft-summary{margin-bottom:15px}.editor-help{font-size:11px}.reader-secondary{gap:9px}.reader-tools{gap:8px;flex-wrap:wrap}}\n\n.expanded .reader-heading,.expanded .viewbar,.expanded .page-tools,.expanded .page-notes{display:none}.restore-reader{position:absolute;top:12px;right:12px;z-index:2;display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:34px;padding:7px 12px;border:1px solid #ced9c5;border-radius:9px;background:#fffef7ed;color:var(--green-dark);font-size:12px;box-shadow:0 3px 15px #1c38221a}.restore-reader[hidden]{display:none}.restore-reader svg{width:15px;height:15px}.restore-reader:hover{background:#fffef7;box-shadow:0 4px 17px #1c38222b}.expanded .content{min-height:0;flex:1}.expanded .original-view,.expanded .source-view{padding:24px 30px}@media(max-width:480px){.restore-reader{top:10px;right:10px}.expanded .original-view,.expanded .source-view{padding:20px}}\n\n.file-hint{font-size:11px;font-weight:400;line-height:1.7;color:#879078;overflow-wrap:anywhere}\n\n.reader-title-row{display:flex;align-items:baseline;gap:8px 16px;flex-wrap:wrap}.reader-title-row .reader-title{flex:0 1 auto}.reader-title-row .reader-origin{font-size:11px;line-height:1.8;color:#879078;margin:0;flex:1 1 220px}.danger-button{color:#a05d51}.danger-button:hover{color:#973f34}.reader-secondary{gap:9px}\n\n.search-content-button{flex:0 0 auto;font-size:11px;white-space:nowrap;padding:3px 1px}.search-status{font-size:11px;line-height:1.7;color:var(--muted);padding:0 18px 12px;overflow-wrap:anywhere}.search:has(+.search-status:not([hidden])){margin-bottom:8px}\n");
 export { onActivate, onEnable, onDisable, onDelete };
