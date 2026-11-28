@@ -1,4 +1,4 @@
-export const VERSION = '0.7.2';
+export const VERSION = '0.7.3';
 export const PRODUCT = 'tavern-vault';
 export const SCHEMA_VERSION = 1;
 export const UNFILED = 'uncategorized';
@@ -220,7 +220,7 @@ export function extractHtmlPages(text) {
 
 export function friendlyError(error) {
   if (error?.name === 'AbortError') return '已取消，尚未保存。';
-  if (error?.name === 'NotAllowedError') return '文件夹读写权限未获准。请点击“重新授权”，再重试；收藏草稿仍保留。';
+  if (error?.name === 'NotAllowedError') return '文件夹读写权限未获准。请重新选择原文件夹并允许读写。';
   if (error?.name === 'SecurityError') return '浏览器未允许访问文件夹。请使用电脑 Chrome/Edge，并通过 localhost 或 HTTPS 打开酒馆，然后点击选择文件夹。';
   if (error?.name === 'QuotaExceededError') return '磁盘空间不足，收藏未保存成功。请释放空间后重试。';
   if (error?.name === 'NotFoundError') return '文件夹或文件已被移动、删除。请重新选择收藏文件夹。';

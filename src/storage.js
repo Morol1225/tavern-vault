@@ -32,6 +32,23 @@ function plainPreview(original) {
   return `<pre style="white-space:pre-wrap">${escaped}</pre>`;
 }
 
+export async function directoryPermission(directory, { request = false } = {}) {
+  const options = { mode: 'readwrite' };
+  const permission = request ? directory.requestPermission(options) : directory.queryPermission(options);
+  const message = request
+    ? '浏览器未返回授权结果。请点“重新选择原文件夹”。'
+    : '浏览器未返回文件夹权限。请重新选择原文件夹。';
+  let timer;
+  try {
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(message)), request ? 10000 : 4000);
+    });
+    return await Promise.race([permission, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export class VaultStorage {
   constructor(environment = globalThis) {
     this.environment = environment; this.directory = null; this.meta = null;
@@ -43,13 +60,13 @@ export class VaultStorage {
   get pendingDeleteCount() { return this.meta?.deleted?.length || 0; }
   async permission(request = false) {
     if (!this.directory) return false;
-    const options = { mode: 'readwrite' };
-    return await this.directory.queryPermission(options) === 'granted' || request && await this.directory.requestPermission(options) === 'granted';
+    return await directoryPermission(this.directory) === 'granted' ||
+      request && await directoryPermission(this.directory, { request: true }) === 'granted';
   }
   async attach(directory, initialize = true, { signal, onInitialize } = {}) {
     assert(directory?.kind === 'directory', '请选择一个文件夹。');
     signal?.throwIfAborted();
-    assert(await directory.queryPermission({ mode: 'readwrite' }) === 'granted', '尚未获得文件夹的读写权限，请重新授权。');
+    assert(await directoryPermission(directory) === 'granted', '尚未获得读写权限。请重新选择原文件夹并允许读写。');
     signal?.throwIfAborted();
     let raw = await optionalFile(directory, META_FILE);
     signal?.throwIfAborted();
@@ -83,7 +100,7 @@ export class VaultStorage {
   }
   async load({ signal } = {}) {
     const directory = this.directory;
-    assert(directory && await this.permission(), '文件夹需要重新授权，请点击“重新授权”。');
+    assert(directory && await this.permission(), '文件夹需要重新授权。请重新选择原文件夹。');
     signal?.throwIfAborted();
     return this.loadIndex(directory, await readFile(directory, META_FILE), signal);
   }
@@ -170,7 +187,7 @@ export class VaultStorage {
   }
   mutate(action) {
     const run = async () => {
-      assert(this.connected && await this.permission(), '请先连接收藏文件夹，或点击“重新授权”。');
+      assert(this.connected && await this.permission(), '请先连接收藏文件夹。如果需要重新授权，请重新选择原文件夹。');
       const execute = async () => { this.meta = validateMeta(JSON.parse(await readFile(this.directory, META_FILE))); return action(); };
       const locks = this.environment.navigator?.locks;
       return locks ? locks.request(`${PRODUCT}:${this.meta.libraryId}`, execute) : execute();

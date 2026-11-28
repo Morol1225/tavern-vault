@@ -1,27 +1,27 @@
 {
-  "date": "2026-11-28T12:21:05.841Z",
+  "date": "2026-11-28T12:36:38.885Z",
   "kind": "synthetic-browser",
-  "productVersion": "0.7.2",
+  "productVersion": "0.7.3",
   "browser": "151.0.7922.34",
   "realSillyTavern": false,
   "fileSystem": "in-memory FileSystemDirectoryHandle adapter",
   "build": {
-    "version": "0.7.2",
+    "version": "0.7.3",
     "deliveryMode": "extension",
     "kind": "sillytavern-ui-extension",
     "sources": {
-      "src/core.js": "933eaa289dd1f5c29ca544393e679cf3b3cc5587c86f6681ba258646bb01bae0",
-      "src/storage.js": "714de46033140b13acc7ccc9b10c03849c483742f99377d3b3f0726586af3a09",
+      "src/core.js": "754189c5fe44274020148e249fa0da2359e31eb5f622ade741edb95f549bb035",
+      "src/storage.js": "2a5b6ce8f9def62e3e27a31c1db2a4e070a616c2206ce67b752ba884d60188ae",
       "src/capture.js": "97287c03e57d29f76e4e2a4c2b007b6e0ff5411678339617b5e3cbbf9167aebc",
       "src/selection.js": "e088b909b5c6a91f66969cbc972ab1ac6599ffef352f1dec68129d13951a1299",
       "src/host.js": "f2d74dc1752968210fd83a548f1d0b2950621412757a30465271e9172db29e71",
-      "src/ui.js": "c6bb4a13723fee9c740447b8b595ed9d45f2d5aacfa11f0767e859467ba7c72a",
+      "src/ui.js": "c0cde08be3cbaf4335b5d2621c7def177a91d5687a703bcdb5c9cf024a9606b4",
       "src/entry.js": "14699ec46e49cd2bd34c7660156da1890226edab5c0b9d386127ed3395186801",
       "src/ui.css": "acf2ccc728aba85cfde8701ff9829ff6213e39fa5c2eab647b2742a1d5902a21"
     },
     "artifacts": {
-      "index.js": "e7090121ae4ac20d6e4850f3a4ae08297a41c34b5b00cb73e951c377f7c0e819",
-      "manifest.json": "a83d4a85a4e65c07af3d8322b412b75712a91dcd476b285a884c8668a02421da"
+      "index.js": "b52ffeb8f282be947def76c2644e965628e75159bc8bd06a726ffe25f382c1ac",
+      "manifest.json": "80fc8855d29e2c34a8b8b992a3668fa8b9ab473ce717bac1f8bf6a1aa6f15bfc"
     }
   },
   "results": [
@@ -146,7 +146,15 @@
       "result": "passed"
     },
     {
-      "name": "已记住的目录失去授权后可从同一入口重新授权，恢复已有收藏",
+      "name": "已记住的目录仍可从点击动作发起浏览器续权，恢复已有收藏",
+      "result": "passed"
+    },
+    {
+      "name": "续权不回应时退出等待，重选原目录恢复收藏，选错空目录不会建新库",
+      "result": "passed"
+    },
+    {
+      "name": "浏览器未回答权限检查时仍能重选目录，不会被旧查询切回未连接",
       "result": "passed"
     },
     {
@@ -268,17 +276,20 @@
     "opensWhileMemoryStalled": true,
     "skipsCategoryScan": true,
     "cancelAndRetry": true,
-    "rememberedFolderReauthorization": true
+    "rememberedFolderReauthorization": true,
+    "unansweredAuthorizationCanReselect": true,
+    "reselectRefusesEmptyDirectory": true,
+    "unansweredPermissionCheckCanReselect": true
   },
   "screenshots": {
-    "collector-desktop.png": "54543253c7a3a33f9ff826ced21efc7f1b762e339dcd121de640d1f1da948248",
-    "editor-320.png": "bbfa7dee15d5c45df9dd046e3f715ba4b88cfe93020b07ba685bd7db52451aae",
-    "editor-desktop.png": "f314deb30588c917ff1ced2f14a868051eea617cb53b428a4b300e32a0edbd78",
-    "library-320.png": "0745cfb4b4c9d61a15ac5bc7301d065a6852a4b2d2db6a151bfaf7bc872bca53",
-    "library-390.png": "7dd9c2a0d84a8080a887c03fc58fb5b9e37e14f4c5e0b448115123fc15965ff8",
-    "library-desktop.png": "87de72599fd937318cbde79cf7986709091f9e2d11168715a01390b037f9af20",
+    "collector-desktop.png": "107bd87fe8f268714ba94dd679e3254ce174f055dfdbfa421c392912525a6d7b",
+    "editor-320.png": "17fd568562fcefd857062a3672c6071f535c92466ccb662fc30f864efb5dc349",
+    "editor-desktop.png": "2fe342121aeb4deebe2d924a86c264ab9f5b3d80a10d3e40d568091c80a08964",
+    "library-320.png": "9ad381136da4f9dd8f05334cc75a3571040b310cdf066af13645e6884416fe7d",
+    "library-390.png": "124e5c72217ace40e73f5dd0cbc41a6a1dc99d13f7b4652b942c9c27f08d3ae1",
+    "library-desktop.png": "a653f4f2b7e700d3548c5f8f8055c0f6855bd382883adb2ecae7fc764473d01a",
     "library-expanded-320.png": "d7ef70e0bc9a99a8c30a5b981ba4c07cf0d56aceebabe9ab81b8376b148dc993",
-    "library-expanded.png": "86a4f2f8ad90d6dd458edcaa467b5b56fe8cf58020d6ef75b20353adda35a2fd",
-    "settings-entry.png": "5631ae261c883e9e4747c6dba6d7ddfc176a57d22a73aace7ff74b812af1a67b"
+    "library-expanded.png": "25dbd8e6a26c9b7aedff8dad20c93781140bf03c900f816b655ed08545f18ce2",
+    "settings-entry.png": "05963566b596069225a0feb541472f2c1663c07cdfce48cd71787c78586e491a"
   }
 }

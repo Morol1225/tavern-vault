@@ -592,8 +592,37 @@ try {
       const { DirectoryMemory } = await import('/src/storage.js');
       if (await new DirectoryMemory(window).get() !== next) return false;
       next.state.permission = 'prompt';
-      next.requestPermission = async () => { next.state.permission = 'granted'; return 'granted'; };
+      next.requestPermission = async () => {
+        window.previewAuthorizationGesture = navigator.userActivation.isActive;
+        next.state.permission = 'granted';
+        return 'granted';
+      };
       return true;
+    };
+    window.previewStallRememberedAuthorization = () => {
+      const empty = new MemoryDirectory('误选的空文件夹');
+      next.state.permission = 'prompt';
+      window.previewReopenCalls = { request: 0, pick: 0 };
+      next.requestPermission = () => {
+        window.previewReopenCalls.request++;
+        return new Promise(resolve => { window.previewLateAuthorization = resolve; });
+      };
+      window.showDirectoryPicker = async options => {
+        window.previewPickerCall = { gesture: navigator.userActivation.isActive, ...options };
+        if (++window.previewReopenCalls.pick === 1) return empty;
+        next.state.permission = 'granted';
+        return next;
+      };
+      window.previewWrongDirectoryWrites = () => empty.children.size;
+    };
+    window.previewStallPermissionCheck = () => {
+      const queryPermission = next.queryPermission.bind(next);
+      next.queryPermission = () => new Promise(resolve => { window.previewLatePermissionCheck = resolve; });
+      window.showDirectoryPicker = async () => {
+        next.queryPermission = queryPermission;
+        next.state.permission = 'granted';
+        return next;
+      };
     };
   });
   const retryPick = retry.locator('#tavern-vault-root .folder-box [data-action="connect"]');
@@ -612,13 +641,54 @@ try {
   await retry.getByRole('button', { name: '关闭储藏库', exact: true }).click();
   await retry.getByRole('button', { name: '重载扩展', exact: true }).click();
   await retry.getByRole('button', { name: '打开储藏库', exact: true }).click();
-  await retry.getByText('已记住收藏文件夹。点击“重新授权”即可继续读取。', { exact: true }).waitFor();
-  assert.equal(await retryPick.textContent(), '重新授权');
-  await retryPick.click();
-  await retry.getByRole('heading', { name: '重新连接的记录', exact: true }).waitFor();
-  await retry.close();
+  const reselectMessage = '已记住收藏文件夹。请重新选择原文件夹以授权。';
+  const tryAuthorization = retry.getByRole('button', { name: '尝试重新授权', exact: true });
+  const restoredHeading = retry.getByRole('heading', { name: '重新连接的记录', exact: true });
+  const reopenExtension = async () => {
+    await retry.getByRole('button', { name: '关闭储藏库', exact: true }).click();
+    await retry.getByRole('button', { name: '重载扩展', exact: true }).click();
+    await retry.getByRole('button', { name: '打开储藏库', exact: true }).click();
+  };
+  await retry.getByText(reselectMessage, { exact: true }).waitFor();
+  assert.equal(await retryPick.textContent(), '重新选择原文件夹');
+  await tryAuthorization.click();
+  await restoredHeading.waitFor();
+  assert.equal(await retry.evaluate(() => window.previewAuthorizationGesture), true);
   folderConnection.rememberedFolderReauthorization = true;
-  passed('已记住的目录失去授权后可从同一入口重新授权，恢复已有收藏');
+  passed('已记住的目录仍可从点击动作发起浏览器续权，恢复已有收藏');
+
+  await retry.evaluate(() => window.previewStallRememberedAuthorization());
+  await reopenExtension();
+  await retry.getByText(reselectMessage, { exact: true }).waitFor();
+  await tryAuthorization.click();
+  await retry.getByRole('button', { name: '取消等待', exact: true }).waitFor();
+  await retry.getByText('浏览器未返回授权结果。请点“重新选择原文件夹”。', { exact: true }).waitFor({ timeout: 13000 });
+  assert.equal(await retryPick.isEnabled(), true);
+  await retryPick.click();
+  await retry.getByText('找不到 tavern-vault.json。请重新选择原收藏文件夹的最外层。', { exact: true }).waitFor();
+  assert.equal(await retry.evaluate(() => window.previewWrongDirectoryWrites()), 0);
+  await retryPick.click();
+  await restoredHeading.waitFor();
+  assert.deepEqual(await retry.evaluate(() => window.previewReopenCalls), { request: 1, pick: 2 });
+  assert.deepEqual(await retry.evaluate(() => window.previewPickerCall), { gesture: true, id: 'tavern-vault', mode: 'readwrite' });
+  await retry.evaluate(() => window.previewLateAuthorization('denied'));
+  assert.equal(await restoredHeading.isVisible(), true);
+  assert.equal(await retry.getByText('浏览器未授予读写权限。请点“重新选择原文件夹”。', { exact: true }).isVisible(), false);
+  folderConnection.unansweredAuthorizationCanReselect = true;
+  folderConnection.reselectRefusesEmptyDirectory = true;
+  passed('续权不回应时退出等待，重选原目录恢复收藏，选错空目录不会建新库');
+
+  await retry.evaluate(() => window.previewStallPermissionCheck());
+  await reopenExtension();
+  await retry.getByText('浏览器暂时无法恢复上次的目录。请重新选择原收藏文件夹。', { exact: true }).waitFor({ timeout: 6500 });
+  assert.equal(await retryPick.isEnabled(), true);
+  await retryPick.click();
+  await restoredHeading.waitFor();
+  await retry.evaluate(() => window.previewLatePermissionCheck('denied'));
+  assert.equal(await restoredHeading.isVisible(), true);
+  folderConnection.unansweredPermissionCheckCanReselect = true;
+  passed('浏览器未回答权限检查时仍能重选目录，不会被旧查询切回未连接');
+  await retry.close();
   assert.deepEqual(errors, []);
   passed('上述测试无未处理页面脚本异常');
   const nativePage = await context.newPage();

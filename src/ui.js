@@ -1,6 +1,7 @@
 import { VERSION, UNFILED, sourceLabel, normalized, friendlyError, assert, editToken, compactSource } from './core.js';
 import { captureFloor, preparePreview } from './capture.js';
 import { selectDraft } from './selection.js';
+import { directoryPermission } from './storage.js';
 
 const ICON_PATHS = {
   shelf: '<path d="M4 4h16v16H4zM4 12h16M8 4v8m5-8v8m4 2v6M8 14v6"/>',
@@ -40,6 +41,7 @@ const SHELL = `
           <span class="folder-icon">${icon('folder')}</span><h3 class="folder-name">还没有连接文件夹</h3>
           <p class="folder-status">收藏会保存在你选择的电脑文件夹里。</p>
           <button data-action="connect" type="button" class="connect">选择收藏文件夹</button>
+          <button data-action="reauthorize" type="button" class="change-folder" hidden>尝试重新授权</button>
           <button data-action="choose" type="button" class="change-folder" hidden>换个文件夹</button>
           <button data-action="migrate" type="button" class="connect" hidden>按分类整理旧收藏</button>
           <button data-action="retry-deletions" type="button" class="connect" hidden>重试清理已删除文件</button>
@@ -55,7 +57,7 @@ const SHELL = `
         <div class="reader-empty">
           <div class="empty-illustration">${icon('bookmark')}<i></i><i></i><i></i></div>
           <h2>留住一段喜欢的对话</h2><p>连接收藏文件夹后，点击聊天楼层旁的“收藏”。<br>留下的文字和页面，都可以在这里慢慢读。</p>
-          <button class="primary" data-action="connect" type="button">${icon('folder')}选择收藏文件夹</button>
+          <button class="primary" data-action="connect" type="button">${icon('folder')}<span>选择收藏文件夹</span></button>
         </div>
         <div class="reader-filled" hidden>
           <header class="reader-heading">
@@ -203,7 +205,9 @@ export class VaultUI {
       const directory = await this.memory.get();
       if (!directory || !stillRestoring()) return;
       this.pendingDirectory = directory;
-      const permission = await directory.queryPermission({ mode: 'readwrite' });
+      this.notice('正在检查上次文件夹的读写权限…');
+      this.renderConnection();
+      const permission = await directoryPermission(directory);
       if (!stillRestoring()) return;
       if (permission === 'granted') {
         await this.withDirectoryLoad('正在读取上次的收藏文件夹…', async ({ controller }) => {
@@ -213,7 +217,7 @@ export class VaultUI {
           this.notice('已从电脑文件夹读取收藏。');
         });
       } else {
-        this.notice('已记住收藏文件夹。点击“重新授权”即可继续读取。');
+        this.notice('已记住收藏文件夹。请重新选择原文件夹以授权。');
         this.renderConnection();
       }
     } catch {
@@ -260,26 +264,38 @@ export class VaultUI {
     this.opener?.focus?.();
   }
 
-  async chooseDirectory(forcePicker = false) {
+  async chooseDirectory({ change = false, reauthorize = false } = {}) {
+    if (this.busy || this.directoryLoad) return;
     const directory = this.pendingDirectory || this.storage.directory;
-    await this.withDirectoryLoad('请在浏览器中选择文件夹或完成授权…', async load => {
-      const { signal } = load.controller;
-      let chosen;
-      const reauthorize = !forcePicker && Boolean(directory);
-      // Invoke the permission prompt/picker directly in the original click task.
+    const reconnect = Boolean(directory) && !change;
+    if (reauthorize && !reconnect) return;
+    let selection;
+    try {
+      // Start the browser operation in the click handler, before disabling its button.
       if (reauthorize) {
-        const state = await directory.requestPermission({ mode: 'readwrite' });
-        signal.throwIfAborted();
-        assert(state === 'granted', '文件夹授权未通过，可以重试。');
-        chosen = directory;
+        selection = directoryPermission(directory, { request: true }).then(state => {
+          assert(state === 'granted', '浏览器未授予读写权限。请点“重新选择原文件夹”。');
+          return directory;
+        });
       } else {
         assert(this.host.window.isSecureContext && typeof this.host.window.showDirectoryPicker === 'function',
           '当前环境不支持文件夹直读写。请用电脑 Chrome/Edge，并通过 localhost 或 HTTPS 打开酒馆。');
-        chosen = await this.host.window.showDirectoryPicker({ id: 'tavern-vault', mode: 'readwrite' });
+        selection = this.host.window.showDirectoryPicker({ id: 'tavern-vault', mode: 'readwrite' });
       }
+    } catch (error) { this.showError(error); return; }
+
+    const message = reauthorize
+      ? '正在等浏览器授权。没有弹窗时，可取消等待并重新选择原文件夹。'
+      : reconnect ? '请在系统窗口选择含 tavern-vault.json 的原收藏文件夹。'
+        : '请在系统窗口选择收藏文件夹并允许读写。';
+    await this.withDirectoryLoad(message, async load => {
+      const { signal } = load.controller;
+      const chosen = await selection;
       signal.throwIfAborted();
+      load.waitingForBrowser = false;
       this.setDirectoryMessage('正在读取收藏索引…');
-      await this.storage.attach(chosen, !reauthorize, { signal, onInitialize: () => {
+      this.updateDisabled();
+      await this.storage.attach(chosen, !reconnect, { signal, onInitialize: () => {
         load.initializing = true;
         this.setDirectoryMessage('正在创建收藏库…');
         this.updateDisabled();
@@ -291,7 +307,7 @@ export class VaultUI {
       this.$('.form-error').hidden = true;
       this.notice(`已连接“${chosen.name}”，收藏直接保存在这个电脑文件夹。`);
       this.rememberDirectory(chosen);
-    });
+    }, { waitingForBrowser: true });
   }
 
   rememberDirectory(directory) {
@@ -314,11 +330,11 @@ export class VaultUI {
     this.renderConnection();
   }
 
-  async withDirectoryLoad(message, action) {
+  async withDirectoryLoad(message, action, { waitingForBrowser = false } = {}) {
     if (this.busy || this.directoryLoad) return;
     this.connectionEpoch++;
     this.cancelContentSearch();
-    const load = { controller: new AbortController(), initializing: false, message: '' };
+    const load = { controller: new AbortController(), initializing: false, waitingForBrowser, message: '' };
     this.directoryLoad = load;
     this.setDirectoryMessage(message);
     this.updateDisabled();
@@ -338,7 +354,7 @@ export class VaultUI {
     if (!load || load.initializing) return;
     this.directoryLoad = null;
     load.controller.abort();
-    this.notice('已取消读取文件夹。可以重新选择或授权。');
+    this.notice(load.waitingForBrowser ? '已取消等待。可以重新选择原文件夹。' : '已取消读取文件夹。可以重新选择。');
     this.renderConnection();
     this.updateDisabled();
     if (this.visible) this.focusScope().querySelector('[data-action="connect"]:not([hidden]), [data-action="close"]')?.focus();
@@ -372,6 +388,7 @@ export class VaultUI {
       const action = button.dataset.action;
       if (action === 'cancel-directory-load') {
         button.hidden = !this.directoryLoad || this.directoryLoad.initializing;
+        button.textContent = this.directoryLoad?.waitingForBrowser ? '取消等待' : '取消读取';
         return;
       }
       if (['open', 'close'].includes(action)) {
@@ -419,8 +436,9 @@ export class VaultUI {
       else this.searchContent();
     }
     if (action === 'close') this.close();
-    if (action === 'connect') this.chooseDirectory(false);
-    if (action === 'choose') this.chooseDirectory(true);
+    if (action === 'connect') this.chooseDirectory();
+    if (action === 'reauthorize') this.chooseDirectory({ reauthorize: true });
+    if (action === 'choose') this.chooseDirectory({ change: true });
     if (action === 'cancel-directory-load') this.cancelDirectoryLoad();
     if (action === 'refresh') {
       this.withDirectoryLoad('正在重新读取收藏索引…', async ({ controller }) => {
@@ -747,14 +765,17 @@ export class VaultUI {
     this.text('.folder-name', directory?.name || '还没有连接文件夹');
     this.text('.folder-status', this.directoryLoad?.message || (connected
       ? this.directoryMemoryWarning ? '已连接。浏览器未能记住目录，下次请重新选择。' : '直接保存到此电脑文件夹。'
-      : directory ? '重新授权后继续读取原有收藏。' : '收藏会保存在你选择的电脑文件夹里。'));
-    this.text('.connect', directory ? '重新授权' : '选择收藏文件夹');
-    this.$('.change-folder').hidden = !directory;
+      : directory ? '重新选择原文件夹即可继续。' : '收藏会保存在你选择的电脑文件夹里。'));
+    const connectLabel = directory ? '重新选择原文件夹' : '选择收藏文件夹';
+    this.text('.connect', connectLabel);
+    this.text('.reader-empty .primary span', connectLabel);
+    this.$('[data-action="reauthorize"]').hidden = !directory;
+    this.$('[data-action="choose"]').hidden = !directory;
     this.$('[data-action="migrate"]').hidden = !connected || !this.storage.legacyCount;
     this.$('[data-action="retry-deletions"]').hidden = !connected || !this.storage.pendingDeleteCount;
     this.$('.connection-dot').classList.toggle('connected', connected);
     this.text('.sheet-folder-name', this.directoryLoad?.message || (connected ? `保存位置：${directory.name}` : '保存前，请先选择收藏文件夹。'));
-    this.text('.sheet-folder [data-action="connect"]', directory ? '重新授权' : '选择文件夹');
+    this.text('.sheet-folder [data-action="connect"]', directory ? connectLabel : '选择文件夹');
     this.$('.sheet-folder [data-action="connect"]').hidden = Boolean(this.directoryLoad);
     this.$('.reader-empty .primary').hidden = connected;
     this.text('.issue-count', this.storage.issues.length ? `${this.storage.issues.length} 条损坏或未完成记录已略过` : '');
