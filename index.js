@@ -1,6 +1,6 @@
-/* 储藏库 v0.7.1 | SillyTavern 原生扩展 | 无远程代码依赖 */
+/* 储藏库 v0.7.2 | SillyTavern 原生扩展 | 无远程代码依赖 */
 // src/core.js
-const VERSION = '0.7.1';
+const VERSION = '0.7.2';
 const PRODUCT = 'tavern-vault';
 const SCHEMA_VERSION = 1;
 const UNFILED = 'uncategorized';
@@ -1284,10 +1284,20 @@ class VaultUI {
   }
 
   open(opener) {
-    if (!this.visible) this.opener = opener || this.host.document.activeElement;
+    const opening = !this.visible;
+    const resetList = opening && (this.query !== '' || this.category !== '*');
+    if (opening) this.opener = opener || this.host.document.activeElement;
     this.$('.veil').hidden = false;
+    if (resetList) {
+      this.category = '*';
+      this.query = '';
+      this.$('.search input').value = '';
+      this.render();
+    } else {
+      this.renderReader();
+    }
+    if (opening) this.$('.items').scrollTop = 0;
     this.$('.surface').focus();
-    this.renderReader();
   }
 
   close() {
@@ -1295,7 +1305,10 @@ class VaultUI {
     this.cancelDirectoryLoad();
     this.setExpanded(false, false);
     this.$('.veil').hidden = true;
-    this.cancelContentSearch(); this.query = ''; this.$('.search input').value = '';
+    this.cancelContentSearch();
+    const selected = this.$('.item.selected');
+    selected?.classList.remove('selected');
+    selected?.setAttribute('aria-pressed', 'false');
     this.selectedId = null; this.storage.releaseEntry(); this.$('.surface').classList.remove('has-selection');
     this.$('.sheet-veil').hidden = true;
     this.clearContentEditor();

@@ -1,27 +1,27 @@
 {
-  "date": "2026-11-28T11:59:07.863Z",
+  "date": "2026-11-28T12:21:05.841Z",
   "kind": "synthetic-browser",
-  "productVersion": "0.7.1",
+  "productVersion": "0.7.2",
   "browser": "151.0.7922.34",
   "realSillyTavern": false,
   "fileSystem": "in-memory FileSystemDirectoryHandle adapter",
   "build": {
-    "version": "0.7.1",
+    "version": "0.7.2",
     "deliveryMode": "extension",
     "kind": "sillytavern-ui-extension",
     "sources": {
-      "src/core.js": "35831c227b359eddbe9964aa2a0df97f9d47359ade43416bc771a0753a10c38d",
+      "src/core.js": "933eaa289dd1f5c29ca544393e679cf3b3cc5587c86f6681ba258646bb01bae0",
       "src/storage.js": "714de46033140b13acc7ccc9b10c03849c483742f99377d3b3f0726586af3a09",
       "src/capture.js": "97287c03e57d29f76e4e2a4c2b007b6e0ff5411678339617b5e3cbbf9167aebc",
       "src/selection.js": "e088b909b5c6a91f66969cbc972ab1ac6599ffef352f1dec68129d13951a1299",
       "src/host.js": "f2d74dc1752968210fd83a548f1d0b2950621412757a30465271e9172db29e71",
-      "src/ui.js": "2fede8e350a15fe63c802196b2cad3c3d30b8d429396734338d1231cd56a3d3c",
+      "src/ui.js": "c6bb4a13723fee9c740447b8b595ed9d45f2d5aacfa11f0767e859467ba7c72a",
       "src/entry.js": "14699ec46e49cd2bd34c7660156da1890226edab5c0b9d386127ed3395186801",
       "src/ui.css": "acf2ccc728aba85cfde8701ff9829ff6213e39fa5c2eab647b2742a1d5902a21"
     },
     "artifacts": {
-      "index.js": "6d78c87f75aede2b57ac455a56957dfc1c92cfbba9c44022c0216f31e625330d",
-      "manifest.json": "051bb0dacd7e5d5913b46536a28d16e68d1639e9daa2424eded075b72f08b442"
+      "index.js": "e7090121ae4ac20d6e4850f3a4ae08297a41c34b5b00cb73e951c377f7c0e819",
+      "manifest.json": "a83d4a85a4e65c07af3d8322b412b75712a91dcd476b285a884c8668a02421da"
     }
   },
   "results": [
@@ -66,6 +66,10 @@
       "result": "passed"
     },
     {
+      "name": "普通搜索无结果时关闭重开，搜索框和全部收藏列表同时复位，未读磁盘",
+      "result": "passed"
+    },
+    {
       "name": "扩展重载后恢复同一模拟库，入口和楼层按钮无重复",
       "result": "passed"
     },
@@ -75,6 +79,10 @@
     },
     {
       "name": "只有点击全文搜索才逐条读取正文，不自动打开匹配项；停止搜索后不再继续扫描",
+      "result": "passed"
+    },
+    {
+      "name": "全文搜索结束或进行中关闭，重开恢复全部收藏，上一轮结果不会盖回列表",
       "result": "passed"
     },
     {
@@ -263,14 +271,14 @@
     "rememberedFolderReauthorization": true
   },
   "screenshots": {
-    "collector-desktop.png": "b2002a4cee8c84e722dda98c8ffe23cc7331ce07ed8ea5e551bea2981e564e82",
+    "collector-desktop.png": "54543253c7a3a33f9ff826ced21efc7f1b762e339dcd121de640d1f1da948248",
     "editor-320.png": "bbfa7dee15d5c45df9dd046e3f715ba4b88cfe93020b07ba685bd7db52451aae",
     "editor-desktop.png": "f314deb30588c917ff1ced2f14a868051eea617cb53b428a4b300e32a0edbd78",
-    "library-320.png": "190dd933ae87af9de7c0f6e043df3bf36ca6df14063ea12620215341d8002823",
-    "library-390.png": "363c9cd375ff199fb3b4defcaef9fd527488a0667c1b302cec3ad7a1233ba623",
-    "library-desktop.png": "83beb2b90327a8a1fbb52ea94764966dd9c02675bb9567abaf35e28ae1e6d9e0",
+    "library-320.png": "0745cfb4b4c9d61a15ac5bc7301d065a6852a4b2d2db6a151bfaf7bc872bca53",
+    "library-390.png": "7dd9c2a0d84a8080a887c03fc58fb5b9e37e14f4c5e0b448115123fc15965ff8",
+    "library-desktop.png": "87de72599fd937318cbde79cf7986709091f9e2d11168715a01390b037f9af20",
     "library-expanded-320.png": "d7ef70e0bc9a99a8c30a5b981ba4c07cf0d56aceebabe9ab81b8376b148dc993",
-    "library-expanded.png": "185d828b953d90c8a10bae62a74cacde66c3f55434850110eca7983068452aca",
-    "settings-entry.png": "05963566b596069225a0feb541472f2c1663c07cdfce48cd71787c78586e491a"
+    "library-expanded.png": "86a4f2f8ad90d6dd458edcaa467b5b56fe8cf58020d6ef75b20353adda35a2fd",
+    "settings-entry.png": "5631ae261c883e9e4747c6dba6d7ddfc176a57d22a73aace7ff74b812af1a67b"
   }
 }

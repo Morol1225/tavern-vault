@@ -156,12 +156,30 @@ try {
   await form.getByRole('button', { name: '保存到文件夹', exact: true }).click();
   await page.locator('#tavern-vault-root .sheet-veil').waitFor({ state: 'hidden' });
   assert.match(await page.locator('#tavern-vault-root .reader-origin').textContent(), /星河夜话 - 归途.*楼层 #0/);
+  const browseSearch = page.getByRole('searchbox', { name: '搜索收藏' });
+  const reopenVault = async () => {
+    await page.getByRole('button', { name: '关闭储藏库', exact: true }).click();
+    await page.getByRole('button', { name: '打开储藏库', exact: true }).click();
+  };
+  const assertInitialList = async () => {
+    assert.equal(await browseSearch.inputValue(), '');
+    assert.equal(await page.locator('#tavern-vault-root [data-category="*"]').getAttribute('aria-pressed'), 'true');
+    assert.equal(await page.locator('#tavern-vault-root .filter-name').textContent(), '全部收藏');
+    assert.equal(await page.locator('#tavern-vault-root .item').count(), 3);
+    assert.equal(await page.locator('#tavern-vault-root .result-count').textContent(), '3 条');
+    assert.equal(await page.locator('#tavern-vault-root .item.selected').count(), 0);
+    assert.equal(await page.locator('#tavern-vault-root .search-status').isVisible(), false);
+  };
   await page.getByRole('searchbox', { name: '搜索收藏' }).fill('雾港手记');
   assert.equal(await page.locator('#tavern-vault-root .item').count(), 2);
   await page.getByRole('searchbox', { name: '搜索收藏' }).fill('不存在的字串');
   await page.getByText('没有找到匹配内容', { exact: true }).waitFor();
-  await page.getByRole('searchbox', { name: '搜索收藏' }).fill('');
   passed('跨聊天收藏、复用旧分类、按来源搜索和无结果状态');
+  const readsBeforeReopen = await page.evaluate(() => window.previewReadCounts());
+  await reopenVault();
+  await assertInitialList();
+  assert.deepEqual(await page.evaluate(() => window.previewReadCounts()), readsBeforeReopen);
+  passed('普通搜索无结果时关闭重开，搜索框和全部收藏列表同时复位，未读磁盘');
 
   await page.getByRole('button', { name: '关闭储藏库', exact: true }).click();
   await page.evaluate(() => window.previewResetReads());
@@ -188,8 +206,8 @@ try {
   await page.getByRole('tab', { name: '原文', exact: true }).click();
   await page.locator('#tavern-vault-root .content pre').waitFor();
   assert.equal(bodyReads(await page.evaluate(() => window.previewReadCounts())), 1);
-  await page.getByRole('button', { name: '关闭储藏库', exact: true }).click();
-  await page.getByRole('button', { name: '打开储藏库', exact: true }).click();
+  await reopenVault();
+  await assertInitialList();
   assert.equal(await page.locator('#tavern-vault-root .content pre').count(), 0);
   assert.equal(bodyReads(await page.evaluate(() => window.previewReadCounts())), 1);
   passed('恢复列表、切分类和普通搜索不读 TXT；点开一条只读一次，切视图复用当前正文，关闭后释放');
@@ -204,6 +222,11 @@ try {
   lazyLoading.explicitFullTextReads = bodyReads(await page.evaluate(() => window.previewReadCounts())) - beforeFullText;
   assert.equal(lazyLoading.explicitFullTextReads, 3);
   assert.equal(await page.locator('#tavern-vault-root .content iframe').count(), 0);
+  const readsAfterFullText = await page.evaluate(() => window.previewReadCounts());
+  await reopenVault();
+  await assertInitialList();
+  assert.deepEqual(await page.evaluate(() => window.previewReadCounts()), readsAfterFullText);
+
   const beforeCancel = bodyReads(await page.evaluate(() => window.previewReadCounts()));
   await page.getByRole('searchbox', { name: '搜索收藏' }).fill('等待取消的正文关键词');
   await page.evaluate(() => window.previewFsFailure({ readDelay: 350 }));
@@ -213,10 +236,18 @@ try {
   lazyLoading.cancelledSearchReads = bodyReads(await page.evaluate(() => window.previewReadCounts())) - beforeCancel;
   assert(lazyLoading.cancelledSearchReads <= 1);
   assert.equal(await page.locator('#tavern-vault-root .search-status').isVisible(), false);
-  await page.evaluate(() => window.previewFsFailure({ readDelay: 0 }));
-  await page.getByRole('searchbox', { name: '搜索收藏' }).fill('');
   passed('只有点击全文搜索才逐条读取正文，不自动打开匹配项；停止搜索后不再继续扫描');
 
+  const beforeCloseSearch = bodyReads(await page.evaluate(() => window.previewReadCounts()));
+  await browseSearch.fill('街角的小咖啡馆');
+  await page.getByRole('button', { name: '全文搜索', exact: true }).click();
+  await reopenVault();
+  await assertInitialList();
+  await page.waitForTimeout(400);
+  assert(bodyReads(await page.evaluate(() => window.previewReadCounts())) - beforeCloseSearch <= 1);
+  await assertInitialList();
+  await page.evaluate(() => window.previewFsFailure({ readDelay: 0 }));
+  passed('全文搜索结束或进行中关闭，重开恢复全部收藏，上一轮结果不会盖回列表');
 
   await page.getByRole('button', { name: '收藏楼层', exact: true }).click();
   const floorForm = page.locator('#tavern-vault-root .number-sheet');
