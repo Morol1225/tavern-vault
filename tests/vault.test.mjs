@@ -554,3 +554,51 @@ test('新收藏只核对可能重复的目标，不会为去重读取整个库',
   assert.equal(duplicate.duplicate, true); assert.equal(duplicate.entry.id, 'lazy-17'); assert.equal(textReads(directory), 1);
   assert(storage.entries.every(entry => !Object.hasOwn(entry, 'original')));
 });
+
+test('连接现有库只读一次根索引，其他分类的目录读取不会阻塞连接或保存', async () => {
+  const { directory, target } = await lazyFixture(2);
+  let unrelatedScans = 0;
+  target.values = () => {
+    unrelatedScans++;
+    throw new Error('其他分类的目录暂时不可用');
+  };
+  const reopened = new VaultStorage({});
+  directory.state.reads = {};
+  await reopened.attach(directory, false);
+  assert.deepEqual(directory.state.reads, { '/tavern-vault.json': 1 });
+  assert.equal(reopened.entries.length, 2);
+  await reopened.load();
+  assert.equal(directory.state.reads['/tavern-vault.json'], 2);
+  assert.equal(textReads(directory), 0);
+
+  const result = await reopened.save(draft('另一个分类的新收藏'), { ...options, categoryId: UNFILED });
+  assert.equal(result.entry.content.folder, '未分类');
+  assert.equal(unrelatedScans, 0);
+});
+
+test('取消连接后，迟到的读取不会换回旧库或初始化一个空目录', async () => {
+  const old = await setup();
+  const { directory: next, storage } = await setup();
+  const fresh = new MemoryDirectory('未初始化的测试目录');
+  for (const directory of [old.directory, fresh]) {
+    const getFileHandle = directory.getFileHandle.bind(directory);
+    let entered, resume;
+    const reading = new Promise(resolve => { entered = resolve; });
+    const delayed = new Promise(resolve => { resume = resolve; });
+    directory.getFileHandle = async (...args) => {
+      entered();
+      await delayed;
+      return getFileHandle(...args);
+    };
+    const controller = new AbortController();
+    const attempt = storage.attach(directory, true, { signal: controller.signal });
+    const rejected = assert.rejects(attempt, error => error.name === 'AbortError');
+    await reading;
+    controller.abort();
+    await storage.attach(next, false);
+    resume();
+    await rejected;
+    assert.equal(storage.directory, next);
+  }
+  assert.equal(fresh.children.size, 0);
+});

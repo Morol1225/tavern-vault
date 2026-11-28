@@ -20,6 +20,11 @@ async function removeIfPresent(directory, name, options) {
 async function legacyContent(directory, record) {
   return record.content.storageId ? (await directory.getDirectoryHandle('content')).getDirectoryHandle(record.content.storageId) : directory;
 }
+async function directoryNames(directory) {
+  const names = [];
+  for await (const entry of directory.values()) names.push(entry.name);
+  return names;
+}
 function recordOnly(entry) { const { original, externalChanged, ...record } = entry; return record; }
 function pageIndex(original) { return extractHtmlPages(original).map(page => ({ label: page.label, kind: page.kind })); }
 function plainPreview(original) {
@@ -30,7 +35,7 @@ function plainPreview(original) {
 export class VaultStorage {
   constructor(environment = globalThis) {
     this.environment = environment; this.directory = null; this.meta = null;
-    this.entries = []; this.issues = []; this.fileNames = []; this.rootNames = []; this.queue = Promise.resolve();
+    this.entries = []; this.issues = []; this.rootNames = []; this.queue = Promise.resolve();
     this.current = null; this.currentDirectory = null; this.pendingRead = null; this.readEpoch = 0;
   }
   get connected() { return Boolean(this.directory && this.meta); }
@@ -41,26 +46,27 @@ export class VaultStorage {
     const options = { mode: 'readwrite' };
     return await this.directory.queryPermission(options) === 'granted' || request && await this.directory.requestPermission(options) === 'granted';
   }
-  async attach(directory, initialize = true) {
+  async attach(directory, initialize = true, { signal, onInitialize } = {}) {
     assert(directory?.kind === 'directory', '请选择一个文件夹。');
-    const prior = { directory: this.directory, meta: this.meta, entries: this.entries, issues: this.issues, fileNames: this.fileNames, rootNames: this.rootNames,
-      current: this.current, currentDirectory: this.currentDirectory };
-    try {
-      assert(await directory.queryPermission({ mode: 'readwrite' }) === 'granted', '尚未获得文件夹的读写权限，请重新授权。');
-      let raw = await optionalFile(directory, META_FILE);
-      if (raw === null) {
-        assert(initialize, '未找到收藏库标识文件，请重新选择原收藏文件夹。');
-        let collision = false;
-        try { await directory.getDirectoryHandle('items'); collision = true; } catch (error) { if (error.name !== 'NotFoundError') throw error; }
-        assert(!collision, '此文件夹已存在 items 目录，无法确认归属。请选择一个空文件夹以保留已有文件。');
-        const meta = { product: PRODUCT, schemaVersion: 3, libraryId: newId(), revision: 0, createdAt: new Date().toISOString(),
-          categories: [{ id: UNFILED, name: '未分类', folder: '未分类' }], entries: [], deleted: [] };
-        raw = JSON.stringify(meta, null, 2);
-        await (await directory.getDirectoryHandle('items', { create: true })).getDirectoryHandle('未分类', { create: true });
-        await writeFile(directory, META_FILE, raw);
-      }
-      this.meta = validateMeta(JSON.parse(raw)); this.directory = directory; await this.load();
-    } catch (error) { Object.assign(this, prior); throw error; }
+    signal?.throwIfAborted();
+    assert(await directory.queryPermission({ mode: 'readwrite' }) === 'granted', '尚未获得文件夹的读写权限，请重新授权。');
+    signal?.throwIfAborted();
+    let raw = await optionalFile(directory, META_FILE);
+    signal?.throwIfAborted();
+    if (raw === null) {
+      assert(initialize, '找不到 tavern-vault.json。请重新选择原收藏文件夹的最外层。');
+      let collision = false;
+      try { await directory.getDirectoryHandle('items'); collision = true; } catch (error) { if (error.name !== 'NotFoundError') throw error; }
+      assert(!collision, '此文件夹已有 items，但找不到 tavern-vault.json，无法确认归属。请检查是否选中了原收藏文件夹的最外层。');
+      const meta = { product: PRODUCT, schemaVersion: 3, libraryId: newId(), revision: 0, createdAt: new Date().toISOString(),
+        categories: [{ id: UNFILED, name: '未分类', folder: '未分类' }], entries: [], deleted: [] };
+      raw = JSON.stringify(meta, null, 2);
+      signal?.throwIfAborted();
+      onInitialize?.();
+      await (await directory.getDirectoryHandle('items', { create: true })).getDirectoryHandle('未分类', { create: true });
+      await writeFile(directory, META_FILE, raw);
+    }
+    return this.loadIndex(directory, raw, signal);
   }
   async readOriginal(record, root = this.directory) {
     validateEntry(record, record.id);
@@ -75,25 +81,44 @@ export class VaultStorage {
     return record.schemaVersion >= 4 ? { ...record, original, content: { ...record.content, originalSha256: sha256, pages: pageIndex(original) } }
       : { ...record, original };
   }
-  async load() {
-    this.releaseEntry();
-    assert(this.directory && await this.permission(), '文件夹需要重新授权，请点击“重新授权”。');
-    const meta = validateMeta(JSON.parse(await readFile(this.directory, META_FILE)));
-    const items = await this.directory.getDirectoryHandle('items');
+  async load({ signal } = {}) {
+    const directory = this.directory;
+    assert(directory && await this.permission(), '文件夹需要重新授权，请点击“重新授权”。');
+    signal?.throwIfAborted();
+    return this.loadIndex(directory, await readFile(directory, META_FILE), signal);
+  }
+  async loadIndex(directory, raw, signal) {
+    signal?.throwIfAborted();
+    const meta = validateMeta(JSON.parse(raw));
+    const items = await directory.getDirectoryHandle('items');
+    signal?.throwIfAborted();
     const records = [...(meta.entries || [])];
     const ignored = new Set([...records.map(entry => entry.id), ...(meta.deleted || []).map(item => item.entry.id)]);
     const issues = [];
+    const rootNames = [];
     const categoryFolders = new Set(meta.categories.filter(category => category.folder).map(category => normalized(category.folder)));
     for await (const handle of items.values()) {
+      signal?.throwIfAborted();
+      rootNames.push(handle.name);
       if (handle.kind !== 'directory' || !safeId(handle.name) || ignored.has(handle.name) || categoryFolders.has(normalized(handle.name))) continue;
       try {
         const raw = await optionalFile(handle, 'entry.json');
+        signal?.throwIfAborted();
         if (raw === null) continue;
         const entry = validateEntry(JSON.parse(raw), handle.name);
         assert(entry.schemaVersion < 4, 'TXT 收藏应登记在收藏库配置中。'); records.push(entry);
-      } catch (error) { if (['NotAllowedError', 'SecurityError'].includes(error.name)) throw error; issues.push({ id: handle.name, message: error.message }); }
+      } catch (error) {
+        if (['AbortError', 'NotAllowedError', 'SecurityError'].includes(error.name)) throw error;
+        issues.push({ id: handle.name, message: error.message });
+      }
     }
-    this.meta = meta; this.entries = records.map(recordOnly).sort((a, b) => b.savedAt.localeCompare(a.savedAt)); this.issues = issues; await this.refreshNames();
+    signal?.throwIfAborted();
+    this.releaseEntry();
+    this.directory = directory;
+    this.meta = meta;
+    this.entries = records.map(recordOnly).sort((a, b) => b.savedAt.localeCompare(a.savedAt));
+    this.issues = issues;
+    this.rootNames = rootNames;
     return this.entries;
   }
   releaseEntry() {
@@ -176,16 +201,19 @@ export class VaultStorage {
     let category = name ? this.meta.categories.find(value => normalized(value.name) === normalized(name))
       : this.meta.categories.find(value => value.id === categoryId);
     assert(category || name, '所选分类已经不存在，请重新选择。');
+    const items = await this.directory.getDirectoryHandle('items');
     if (!category?.folder) {
+      this.rootNames = await directoryNames(items);
       const folder = this.categoryFolder(category?.id || categoryId, name);
       category = { ...(category || { id: newId(), name }), folder };
       await this.writeIndex({ categories: [...this.meta.categories.filter(value => value.id !== category.id), category] });
     }
-    await (await this.directory.getDirectoryHandle('items')).getDirectoryHandle(category.folder, { create: true });
-    await this.refreshNames(); return category.id;
+    await items.getDirectoryHandle(category.folder, { create: true });
+    if (!this.rootNames.includes(category.folder)) this.rootNames.push(category.folder);
+    return category.id;
   }
   addCategory(name) { return this.mutate(() => this.ensureCategory({ newCategory: name })); }
-  previewFileName(title, entryId, targetFolder) {
+  previewFileName(title, entryId, targetFolder, fileNames = []) {
     const currentEntry = this.entries.find(entry => entry.id === entryId && entry.schemaVersion === 5);
     const folder = targetFolder ?? currentEntry?.content.folder ?? this.categoryFolder();
     const current = currentEntry?.content.folder === folder ? currentEntry.content.originalFile : null;
@@ -194,10 +222,18 @@ export class VaultStorage {
     if (current && normalized(current) === normalized(name)) return current;
     const reserved = [...(this.meta?.entries || []), ...(this.meta?.deleted || []).map(item => item.entry)]
       .filter(entry => entry.schemaVersion >= 4).flatMap(entry => [textFilePath(entry), ...(entry.cleanup?.files || []).map(file => `${file.folder ? `${file.folder}/` : ''}${file.name}`)]);
-    const occupied = new Set([...this.fileNames, ...reserved].map(normalized));
+    const occupied = new Set([...fileNames.map(name => `${folder}/${name}`), ...reserved].map(normalized));
     let index = 2; let candidate = name;
     while (occupied.has(normalized(`${folder}/${candidate}`))) { assert(index < 100000, '同名文件过多，请换个标题。'); candidate = `${base} (${index++}).txt`; }
     return candidate;
+  }
+  async fileNameForWrite(title, entryId, folder) {
+    const current = this.entries.find(entry => entry.id === entryId && entry.schemaVersion === 5 && entry.content.folder === folder);
+    if (current && (title === current.title || normalized(current.content.originalFile) === normalized(`${titleFileBase(title)}.txt`))) {
+      return current.content.originalFile;
+    }
+    const target = await this.textDirectory({ content: { folder } });
+    return this.previewFileName(title, entryId, folder, await directoryNames(target));
   }
   previewPath(title, { entryId, categoryId = UNFILED, newCategory = '' } = {}) {
     const folder = this.categoryFolder(categoryId, newCategory);
@@ -259,19 +295,7 @@ export class VaultStorage {
     const entry = { ...active, original };
     this.entries = [recordOnly(entry), ...this.entries.filter(item => item.id !== entry.id)].sort((a, b) => b.savedAt.localeCompare(a.savedAt));
     this.releaseEntry(); this.current = entry; this.currentDirectory = this.directory;
-    await this.refreshNames(); return { entry, cleanupPending };
-  }
-  async refreshNames() {
-    this.fileNames = []; this.rootNames = [];
-    const records = [...(this.meta?.entries || []), ...(this.meta?.deleted || []).map(value => value.entry)];
-    const folders = new Set([...(this.meta?.categories || []).map(category => category.folder),
-      ...records.flatMap(record => [record.content.folder, ...(record.cleanup?.files || []).map(file => file.folder)])].filter(Boolean).map(normalized));
-    for await (const handle of (await this.directory.getDirectoryHandle('items')).values()) {
-      this.rootNames.push(handle.name); this.fileNames.push(handle.name);
-      if (handle.kind === 'directory' && folders.has(normalized(handle.name))) {
-        for await (const child of handle.values()) this.fileNames.push(`${handle.name}/${child.name}`);
-      }
-    }
+    return { entry, cleanupPending };
   }
   save(draft, options) {
     return this.mutate(async () => {
@@ -287,8 +311,9 @@ export class VaultStorage {
       }
       const title = String(options.title || '').trim(); assert(title && title.length <= 160, '请填写标题，最多 160 个字符。');
       const categoryId = await this.ensureCategory(options); const now = new Date().toISOString();
+      const folder = this.categoryFolder(categoryId);
       const record = { schemaVersion: 5, id: newId(), title, categoryId, savedAt: now, updatedAt: now, source,
-        content: { folder: this.categoryFolder(categoryId), originalFile: this.previewFileName(title, null, this.categoryFolder(categoryId)), originalSha256: hash, pages: pageIndex(draft.original), warnings: [] } };
+        content: { folder, originalFile: await this.fileNameForWrite(title, null, folder), originalSha256: hash, pages: pageIndex(draft.original), warnings: [] } };
       validateEntry(record, record.id);
       return { ...await this.writeRecord(record, draft.original, true), duplicate: false };
     });
@@ -297,9 +322,9 @@ export class VaultStorage {
     return this.mutate(async () => {
       const entry = await this.getRecord(id); this.checkExpected(entry, options);
       const title = String(options.title || '').trim(); assert(title && title.length <= 160, '请填写标题，最多 160 个字符。');
-      const categoryId = await this.ensureCategory(options); await this.refreshNames();
+      const categoryId = await this.ensureCategory(options);
       const folder = this.categoryFolder(categoryId);
-      const filename = this.previewFileName(title, id, folder);
+      const filename = await this.fileNameForWrite(title, id, folder);
       const next = await this.makeTextEntry(entry, entry.original, title, filename, categoryId);
       const moving = entry.schemaVersion !== 5 || textFilePath(next) !== textFilePath(entry);
       return (await this.writeRecord(next, entry.original, moving, moving)).entry;
@@ -315,7 +340,7 @@ export class VaultStorage {
       if (original === entry.original && (!indexed || indexed.content.originalSha256 === entry.content.originalSha256)) return { entry, unchanged: true, cleanupPending: Boolean(entry.cleanup) };
       await this.ensureCategory({ categoryId: entry.categoryId });
       const folder = this.categoryFolder(entry.categoryId);
-      const filename = this.previewFileName(entry.title, id, folder);
+      const filename = await this.fileNameForWrite(entry.title, id, folder);
       const next = await this.makeTextEntry(entry, original, entry.title, filename); next.editedAt = new Date().toISOString();
       const moving = entry.schemaVersion !== 5 || textFilePath(next) !== textFilePath(entry);
       return { ...await this.writeRecord(next, original, moving, original !== entry.original || moving), unchanged: false };
@@ -388,7 +413,7 @@ export class VaultStorage {
       const clean = await this.finishCleanup(recordOnly(entry));
       this.entries = this.entries.map(value => value.id === id ? clean : value);
       if (this.current?.id === id) this.current = { ...clean, original: entry.original };
-      await this.refreshNames(); return clean;
+      return clean;
     });
   }
   async migrate(options = {}) {
@@ -400,7 +425,8 @@ export class VaultStorage {
       for (const id of ids) {
         const entry = await this.getRecord(id); await this.ensureCategory({ categoryId: entry.categoryId });
         const folder = this.categoryFolder(entry.categoryId);
-        const next = await this.makeTextEntry(entry, entry.original, entry.title, this.previewFileName(entry.title, id, folder));
+        const filename = await this.fileNameForWrite(entry.title, id, folder);
+        const next = await this.makeTextEntry(entry, entry.original, entry.title, filename);
         const result = await this.writeRecord(next, entry.original, true); converted++;
         if (result.cleanupPending) cleanupPending++;
       }
@@ -423,7 +449,8 @@ export class VaultStorage {
         deleted: [...(this.meta.deleted || []), { entry: recordOnly(entry), deletedAt: new Date().toISOString() }] });
       this.entries = this.entries.filter(item => item.id !== id);
       if (this.current?.id === id || this.pendingRead?.id === id) this.releaseEntry();
-      await this.finishDeletions(); await this.refreshNames(); return { cleanupPending: this.pendingDeleteCount > 0 };
+      await this.finishDeletions();
+      return { cleanupPending: this.pendingDeleteCount > 0 };
     });
   }
   async finishDeletions() {
@@ -435,7 +462,7 @@ export class VaultStorage {
       } catch { /* Keep the pending operation visible for an explicit retry. */ }
     }
   }
-  retryDeletions() { return this.mutate(async () => { await this.finishDeletions(); await this.refreshNames(); return this.pendingDeleteCount; }); }
+  retryDeletions() { return this.mutate(async () => { await this.finishDeletions(); return this.pendingDeleteCount; }); }
   async readPage(entry, index = -1) {
     validateEntry(entry, entry.id);
     entry = await this.openEntry(entry.id);
@@ -454,25 +481,44 @@ export class VaultStorage {
 
 export class DirectoryMemory {
   constructor(environment) { this.environment = environment; }
-  async database() {
+  access(mode, action) {
     return new Promise((resolve, reject) => {
-      const request = this.environment.indexedDB.open(`${PRODUCT}-directory`, 1);
-      request.onupgradeneeded = () => request.result.createObjectStore('preferences');
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error);
+      let db, transaction, finished = false;
+      const finish = (error, result) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timeout);
+        db?.close();
+        if (error) reject(error);
+        else resolve(result);
+      };
+      const fail = error => {
+        try { transaction?.abort(); } catch { /* The transaction may already be closed. */ }
+        finish(error || new Error('无法记住文件夹。'));
+      };
+      const timeout = setTimeout(() => fail(new Error('浏览器记住目录的操作超时。')), 4000);
+      let request;
+      try { request = this.environment.indexedDB.open(`${PRODUCT}-directory`, 1); }
+      catch (error) { fail(error); return; }
+      request.onblocked = () => fail(new Error('浏览器的目录记忆被占用。'));
+      request.onerror = () => fail(request.error);
+      request.onupgradeneeded = () => {
+        if (finished) { request.transaction?.abort(); return; }
+        request.result.createObjectStore('preferences');
+      };
+      request.onsuccess = () => {
+        db = request.result;
+        if (finished) { db.close(); return; }
+        db.onversionchange = () => db.close();
+        try {
+          transaction = db.transaction('preferences', mode);
+          const operation = action(transaction.objectStore('preferences'));
+          transaction.oncomplete = () => finish(null, operation.result);
+          transaction.onerror = () => fail(transaction.error);
+          transaction.onabort = () => fail(transaction.error);
+        } catch (error) { fail(error); }
+      };
     });
-  }
-  async access(mode, action) {
-    const db = await this.database();
-    try {
-      return await new Promise((resolve, reject) => {
-        const transaction = db.transaction('preferences', mode);
-        const request = action(transaction.objectStore('preferences'));
-        transaction.oncomplete = () => resolve(request.result);
-        transaction.onerror = () => reject(transaction.error);
-        transaction.onabort = () => reject(transaction.error || new Error('无法记住文件夹。'));
-      });
-    } finally { db.close(); }
   }
   get() { return this.access('readonly', store => store.get('directory')); }
   set(directory) { return this.access('readwrite', store => store.put(directory, 'directory')); }

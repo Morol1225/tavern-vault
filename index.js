@@ -1,6 +1,6 @@
-/* 储藏库 v0.7.0 | SillyTavern 原生扩展 | 无远程代码依赖 */
+/* 储藏库 v0.7.1 | SillyTavern 原生扩展 | 无远程代码依赖 */
 // src/core.js
-const VERSION = '0.7.0';
+const VERSION = '0.7.1';
 const PRODUCT = 'tavern-vault';
 const SCHEMA_VERSION = 1;
 const UNFILED = 'uncategorized';
@@ -252,6 +252,11 @@ async function removeIfPresent(directory, name, options) {
 async function legacyContent(directory, record) {
   return record.content.storageId ? (await directory.getDirectoryHandle('content')).getDirectoryHandle(record.content.storageId) : directory;
 }
+async function directoryNames(directory) {
+  const names = [];
+  for await (const entry of directory.values()) names.push(entry.name);
+  return names;
+}
 function recordOnly(entry) { const { original, externalChanged, ...record } = entry; return record; }
 function pageIndex(original) { return extractHtmlPages(original).map(page => ({ label: page.label, kind: page.kind })); }
 function plainPreview(original) {
@@ -262,7 +267,7 @@ function plainPreview(original) {
 class VaultStorage {
   constructor(environment = globalThis) {
     this.environment = environment; this.directory = null; this.meta = null;
-    this.entries = []; this.issues = []; this.fileNames = []; this.rootNames = []; this.queue = Promise.resolve();
+    this.entries = []; this.issues = []; this.rootNames = []; this.queue = Promise.resolve();
     this.current = null; this.currentDirectory = null; this.pendingRead = null; this.readEpoch = 0;
   }
   get connected() { return Boolean(this.directory && this.meta); }
@@ -273,26 +278,27 @@ class VaultStorage {
     const options = { mode: 'readwrite' };
     return await this.directory.queryPermission(options) === 'granted' || request && await this.directory.requestPermission(options) === 'granted';
   }
-  async attach(directory, initialize = true) {
+  async attach(directory, initialize = true, { signal, onInitialize } = {}) {
     assert(directory?.kind === 'directory', '请选择一个文件夹。');
-    const prior = { directory: this.directory, meta: this.meta, entries: this.entries, issues: this.issues, fileNames: this.fileNames, rootNames: this.rootNames,
-      current: this.current, currentDirectory: this.currentDirectory };
-    try {
-      assert(await directory.queryPermission({ mode: 'readwrite' }) === 'granted', '尚未获得文件夹的读写权限，请重新授权。');
-      let raw = await optionalFile(directory, META_FILE);
-      if (raw === null) {
-        assert(initialize, '未找到收藏库标识文件，请重新选择原收藏文件夹。');
-        let collision = false;
-        try { await directory.getDirectoryHandle('items'); collision = true; } catch (error) { if (error.name !== 'NotFoundError') throw error; }
-        assert(!collision, '此文件夹已存在 items 目录，无法确认归属。请选择一个空文件夹以保留已有文件。');
-        const meta = { product: PRODUCT, schemaVersion: 3, libraryId: newId(), revision: 0, createdAt: new Date().toISOString(),
-          categories: [{ id: UNFILED, name: '未分类', folder: '未分类' }], entries: [], deleted: [] };
-        raw = JSON.stringify(meta, null, 2);
-        await (await directory.getDirectoryHandle('items', { create: true })).getDirectoryHandle('未分类', { create: true });
-        await writeFile(directory, META_FILE, raw);
-      }
-      this.meta = validateMeta(JSON.parse(raw)); this.directory = directory; await this.load();
-    } catch (error) { Object.assign(this, prior); throw error; }
+    signal?.throwIfAborted();
+    assert(await directory.queryPermission({ mode: 'readwrite' }) === 'granted', '尚未获得文件夹的读写权限，请重新授权。');
+    signal?.throwIfAborted();
+    let raw = await optionalFile(directory, META_FILE);
+    signal?.throwIfAborted();
+    if (raw === null) {
+      assert(initialize, '找不到 tavern-vault.json。请重新选择原收藏文件夹的最外层。');
+      let collision = false;
+      try { await directory.getDirectoryHandle('items'); collision = true; } catch (error) { if (error.name !== 'NotFoundError') throw error; }
+      assert(!collision, '此文件夹已有 items，但找不到 tavern-vault.json，无法确认归属。请检查是否选中了原收藏文件夹的最外层。');
+      const meta = { product: PRODUCT, schemaVersion: 3, libraryId: newId(), revision: 0, createdAt: new Date().toISOString(),
+        categories: [{ id: UNFILED, name: '未分类', folder: '未分类' }], entries: [], deleted: [] };
+      raw = JSON.stringify(meta, null, 2);
+      signal?.throwIfAborted();
+      onInitialize?.();
+      await (await directory.getDirectoryHandle('items', { create: true })).getDirectoryHandle('未分类', { create: true });
+      await writeFile(directory, META_FILE, raw);
+    }
+    return this.loadIndex(directory, raw, signal);
   }
   async readOriginal(record, root = this.directory) {
     validateEntry(record, record.id);
@@ -307,25 +313,44 @@ class VaultStorage {
     return record.schemaVersion >= 4 ? { ...record, original, content: { ...record.content, originalSha256: sha256, pages: pageIndex(original) } }
       : { ...record, original };
   }
-  async load() {
-    this.releaseEntry();
-    assert(this.directory && await this.permission(), '文件夹需要重新授权，请点击“重新授权”。');
-    const meta = validateMeta(JSON.parse(await readFile(this.directory, META_FILE)));
-    const items = await this.directory.getDirectoryHandle('items');
+  async load({ signal } = {}) {
+    const directory = this.directory;
+    assert(directory && await this.permission(), '文件夹需要重新授权，请点击“重新授权”。');
+    signal?.throwIfAborted();
+    return this.loadIndex(directory, await readFile(directory, META_FILE), signal);
+  }
+  async loadIndex(directory, raw, signal) {
+    signal?.throwIfAborted();
+    const meta = validateMeta(JSON.parse(raw));
+    const items = await directory.getDirectoryHandle('items');
+    signal?.throwIfAborted();
     const records = [...(meta.entries || [])];
     const ignored = new Set([...records.map(entry => entry.id), ...(meta.deleted || []).map(item => item.entry.id)]);
     const issues = [];
+    const rootNames = [];
     const categoryFolders = new Set(meta.categories.filter(category => category.folder).map(category => normalized(category.folder)));
     for await (const handle of items.values()) {
+      signal?.throwIfAborted();
+      rootNames.push(handle.name);
       if (handle.kind !== 'directory' || !safeId(handle.name) || ignored.has(handle.name) || categoryFolders.has(normalized(handle.name))) continue;
       try {
         const raw = await optionalFile(handle, 'entry.json');
+        signal?.throwIfAborted();
         if (raw === null) continue;
         const entry = validateEntry(JSON.parse(raw), handle.name);
         assert(entry.schemaVersion < 4, 'TXT 收藏应登记在收藏库配置中。'); records.push(entry);
-      } catch (error) { if (['NotAllowedError', 'SecurityError'].includes(error.name)) throw error; issues.push({ id: handle.name, message: error.message }); }
+      } catch (error) {
+        if (['AbortError', 'NotAllowedError', 'SecurityError'].includes(error.name)) throw error;
+        issues.push({ id: handle.name, message: error.message });
+      }
     }
-    this.meta = meta; this.entries = records.map(recordOnly).sort((a, b) => b.savedAt.localeCompare(a.savedAt)); this.issues = issues; await this.refreshNames();
+    signal?.throwIfAborted();
+    this.releaseEntry();
+    this.directory = directory;
+    this.meta = meta;
+    this.entries = records.map(recordOnly).sort((a, b) => b.savedAt.localeCompare(a.savedAt));
+    this.issues = issues;
+    this.rootNames = rootNames;
     return this.entries;
   }
   releaseEntry() {
@@ -408,16 +433,19 @@ class VaultStorage {
     let category = name ? this.meta.categories.find(value => normalized(value.name) === normalized(name))
       : this.meta.categories.find(value => value.id === categoryId);
     assert(category || name, '所选分类已经不存在，请重新选择。');
+    const items = await this.directory.getDirectoryHandle('items');
     if (!category?.folder) {
+      this.rootNames = await directoryNames(items);
       const folder = this.categoryFolder(category?.id || categoryId, name);
       category = { ...(category || { id: newId(), name }), folder };
       await this.writeIndex({ categories: [...this.meta.categories.filter(value => value.id !== category.id), category] });
     }
-    await (await this.directory.getDirectoryHandle('items')).getDirectoryHandle(category.folder, { create: true });
-    await this.refreshNames(); return category.id;
+    await items.getDirectoryHandle(category.folder, { create: true });
+    if (!this.rootNames.includes(category.folder)) this.rootNames.push(category.folder);
+    return category.id;
   }
   addCategory(name) { return this.mutate(() => this.ensureCategory({ newCategory: name })); }
-  previewFileName(title, entryId, targetFolder) {
+  previewFileName(title, entryId, targetFolder, fileNames = []) {
     const currentEntry = this.entries.find(entry => entry.id === entryId && entry.schemaVersion === 5);
     const folder = targetFolder ?? currentEntry?.content.folder ?? this.categoryFolder();
     const current = currentEntry?.content.folder === folder ? currentEntry.content.originalFile : null;
@@ -426,10 +454,18 @@ class VaultStorage {
     if (current && normalized(current) === normalized(name)) return current;
     const reserved = [...(this.meta?.entries || []), ...(this.meta?.deleted || []).map(item => item.entry)]
       .filter(entry => entry.schemaVersion >= 4).flatMap(entry => [textFilePath(entry), ...(entry.cleanup?.files || []).map(file => `${file.folder ? `${file.folder}/` : ''}${file.name}`)]);
-    const occupied = new Set([...this.fileNames, ...reserved].map(normalized));
+    const occupied = new Set([...fileNames.map(name => `${folder}/${name}`), ...reserved].map(normalized));
     let index = 2; let candidate = name;
     while (occupied.has(normalized(`${folder}/${candidate}`))) { assert(index < 100000, '同名文件过多，请换个标题。'); candidate = `${base} (${index++}).txt`; }
     return candidate;
+  }
+  async fileNameForWrite(title, entryId, folder) {
+    const current = this.entries.find(entry => entry.id === entryId && entry.schemaVersion === 5 && entry.content.folder === folder);
+    if (current && (title === current.title || normalized(current.content.originalFile) === normalized(`${titleFileBase(title)}.txt`))) {
+      return current.content.originalFile;
+    }
+    const target = await this.textDirectory({ content: { folder } });
+    return this.previewFileName(title, entryId, folder, await directoryNames(target));
   }
   previewPath(title, { entryId, categoryId = UNFILED, newCategory = '' } = {}) {
     const folder = this.categoryFolder(categoryId, newCategory);
@@ -491,19 +527,7 @@ class VaultStorage {
     const entry = { ...active, original };
     this.entries = [recordOnly(entry), ...this.entries.filter(item => item.id !== entry.id)].sort((a, b) => b.savedAt.localeCompare(a.savedAt));
     this.releaseEntry(); this.current = entry; this.currentDirectory = this.directory;
-    await this.refreshNames(); return { entry, cleanupPending };
-  }
-  async refreshNames() {
-    this.fileNames = []; this.rootNames = [];
-    const records = [...(this.meta?.entries || []), ...(this.meta?.deleted || []).map(value => value.entry)];
-    const folders = new Set([...(this.meta?.categories || []).map(category => category.folder),
-      ...records.flatMap(record => [record.content.folder, ...(record.cleanup?.files || []).map(file => file.folder)])].filter(Boolean).map(normalized));
-    for await (const handle of (await this.directory.getDirectoryHandle('items')).values()) {
-      this.rootNames.push(handle.name); this.fileNames.push(handle.name);
-      if (handle.kind === 'directory' && folders.has(normalized(handle.name))) {
-        for await (const child of handle.values()) this.fileNames.push(`${handle.name}/${child.name}`);
-      }
-    }
+    return { entry, cleanupPending };
   }
   save(draft, options) {
     return this.mutate(async () => {
@@ -519,8 +543,9 @@ class VaultStorage {
       }
       const title = String(options.title || '').trim(); assert(title && title.length <= 160, '请填写标题，最多 160 个字符。');
       const categoryId = await this.ensureCategory(options); const now = new Date().toISOString();
+      const folder = this.categoryFolder(categoryId);
       const record = { schemaVersion: 5, id: newId(), title, categoryId, savedAt: now, updatedAt: now, source,
-        content: { folder: this.categoryFolder(categoryId), originalFile: this.previewFileName(title, null, this.categoryFolder(categoryId)), originalSha256: hash, pages: pageIndex(draft.original), warnings: [] } };
+        content: { folder, originalFile: await this.fileNameForWrite(title, null, folder), originalSha256: hash, pages: pageIndex(draft.original), warnings: [] } };
       validateEntry(record, record.id);
       return { ...await this.writeRecord(record, draft.original, true), duplicate: false };
     });
@@ -529,9 +554,9 @@ class VaultStorage {
     return this.mutate(async () => {
       const entry = await this.getRecord(id); this.checkExpected(entry, options);
       const title = String(options.title || '').trim(); assert(title && title.length <= 160, '请填写标题，最多 160 个字符。');
-      const categoryId = await this.ensureCategory(options); await this.refreshNames();
+      const categoryId = await this.ensureCategory(options);
       const folder = this.categoryFolder(categoryId);
-      const filename = this.previewFileName(title, id, folder);
+      const filename = await this.fileNameForWrite(title, id, folder);
       const next = await this.makeTextEntry(entry, entry.original, title, filename, categoryId);
       const moving = entry.schemaVersion !== 5 || textFilePath(next) !== textFilePath(entry);
       return (await this.writeRecord(next, entry.original, moving, moving)).entry;
@@ -547,7 +572,7 @@ class VaultStorage {
       if (original === entry.original && (!indexed || indexed.content.originalSha256 === entry.content.originalSha256)) return { entry, unchanged: true, cleanupPending: Boolean(entry.cleanup) };
       await this.ensureCategory({ categoryId: entry.categoryId });
       const folder = this.categoryFolder(entry.categoryId);
-      const filename = this.previewFileName(entry.title, id, folder);
+      const filename = await this.fileNameForWrite(entry.title, id, folder);
       const next = await this.makeTextEntry(entry, original, entry.title, filename); next.editedAt = new Date().toISOString();
       const moving = entry.schemaVersion !== 5 || textFilePath(next) !== textFilePath(entry);
       return { ...await this.writeRecord(next, original, moving, original !== entry.original || moving), unchanged: false };
@@ -620,7 +645,7 @@ class VaultStorage {
       const clean = await this.finishCleanup(recordOnly(entry));
       this.entries = this.entries.map(value => value.id === id ? clean : value);
       if (this.current?.id === id) this.current = { ...clean, original: entry.original };
-      await this.refreshNames(); return clean;
+      return clean;
     });
   }
   async migrate(options = {}) {
@@ -632,7 +657,8 @@ class VaultStorage {
       for (const id of ids) {
         const entry = await this.getRecord(id); await this.ensureCategory({ categoryId: entry.categoryId });
         const folder = this.categoryFolder(entry.categoryId);
-        const next = await this.makeTextEntry(entry, entry.original, entry.title, this.previewFileName(entry.title, id, folder));
+        const filename = await this.fileNameForWrite(entry.title, id, folder);
+        const next = await this.makeTextEntry(entry, entry.original, entry.title, filename);
         const result = await this.writeRecord(next, entry.original, true); converted++;
         if (result.cleanupPending) cleanupPending++;
       }
@@ -655,7 +681,8 @@ class VaultStorage {
         deleted: [...(this.meta.deleted || []), { entry: recordOnly(entry), deletedAt: new Date().toISOString() }] });
       this.entries = this.entries.filter(item => item.id !== id);
       if (this.current?.id === id || this.pendingRead?.id === id) this.releaseEntry();
-      await this.finishDeletions(); await this.refreshNames(); return { cleanupPending: this.pendingDeleteCount > 0 };
+      await this.finishDeletions();
+      return { cleanupPending: this.pendingDeleteCount > 0 };
     });
   }
   async finishDeletions() {
@@ -667,7 +694,7 @@ class VaultStorage {
       } catch { /* Keep the pending operation visible for an explicit retry. */ }
     }
   }
-  retryDeletions() { return this.mutate(async () => { await this.finishDeletions(); await this.refreshNames(); return this.pendingDeleteCount; }); }
+  retryDeletions() { return this.mutate(async () => { await this.finishDeletions(); return this.pendingDeleteCount; }); }
   async readPage(entry, index = -1) {
     validateEntry(entry, entry.id);
     entry = await this.openEntry(entry.id);
@@ -686,25 +713,44 @@ class VaultStorage {
 
 class DirectoryMemory {
   constructor(environment) { this.environment = environment; }
-  async database() {
+  access(mode, action) {
     return new Promise((resolve, reject) => {
-      const request = this.environment.indexedDB.open(`${PRODUCT}-directory`, 1);
-      request.onupgradeneeded = () => request.result.createObjectStore('preferences');
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error);
+      let db, transaction, finished = false;
+      const finish = (error, result) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timeout);
+        db?.close();
+        if (error) reject(error);
+        else resolve(result);
+      };
+      const fail = error => {
+        try { transaction?.abort(); } catch { /* The transaction may already be closed. */ }
+        finish(error || new Error('无法记住文件夹。'));
+      };
+      const timeout = setTimeout(() => fail(new Error('浏览器记住目录的操作超时。')), 4000);
+      let request;
+      try { request = this.environment.indexedDB.open(`${PRODUCT}-directory`, 1); }
+      catch (error) { fail(error); return; }
+      request.onblocked = () => fail(new Error('浏览器的目录记忆被占用。'));
+      request.onerror = () => fail(request.error);
+      request.onupgradeneeded = () => {
+        if (finished) { request.transaction?.abort(); return; }
+        request.result.createObjectStore('preferences');
+      };
+      request.onsuccess = () => {
+        db = request.result;
+        if (finished) { db.close(); return; }
+        db.onversionchange = () => db.close();
+        try {
+          transaction = db.transaction('preferences', mode);
+          const operation = action(transaction.objectStore('preferences'));
+          transaction.oncomplete = () => finish(null, operation.result);
+          transaction.onerror = () => fail(transaction.error);
+          transaction.onabort = () => fail(transaction.error);
+        } catch (error) { fail(error); }
+      };
     });
-  }
-  async access(mode, action) {
-    const db = await this.database();
-    try {
-      return await new Promise((resolve, reject) => {
-        const transaction = db.transaction('preferences', mode);
-        const request = action(transaction.objectStore('preferences'));
-        transaction.oncomplete = () => resolve(request.result);
-        transaction.onerror = () => reject(transaction.error);
-        transaction.onabort = () => reject(transaction.error || new Error('无法记住文件夹。'));
-      });
-    } finally { db.close(); }
   }
   get() { return this.access('readonly', store => store.get('directory')); }
   set(directory) { return this.access('readwrite', store => store.put(directory, 'directory')); }
@@ -1026,6 +1072,7 @@ const ICON_PATHS = {
   arrow: '<path d="m10 5-7 7 7 7M3 12h18"/>',
   expand: '<path d="M9 3H3v6m12-6h6v6M3 15v6h6m12-6v6h-6"/>',
 };
+const listDateFormat = new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric' });
 
 function icon(name) {
   return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON_PATHS[name] || ICON_PATHS.bookmark}</svg>`;
@@ -1080,7 +1127,7 @@ const SHELL = `
         </div>
       </section>
     </div>
-    <footer class="statusbar"><span class="connection-dot"></span><span class="notice" role="status" aria-live="polite">请选择收藏文件夹。</span><span class="issue-count"></span></footer>
+    <footer class="statusbar"><span class="connection-dot"></span><span class="notice" role="status" aria-live="polite">请选择收藏文件夹。</span><button type="button" class="text-button directory-cancel" data-action="cancel-directory-load" hidden>取消读取</button><span class="issue-count"></span></footer>
     <div class="sheet-veil" hidden>
       <form class="sheet" role="dialog" aria-modal="true" aria-labelledby="tv-sheet-title">
         <header><span class="sheet-symbol">${icon('bookmark')}</span><div><h2 id="tv-sheet-title">收藏楼层</h2><p class="sheet-intro">保存此刻的内容，以后随时重读。</p></div><button type="button" data-action="cancel-form" class="icon-button" aria-label="关闭收藏栏">${icon('close')}</button></header>
@@ -1098,7 +1145,7 @@ const SHELL = `
           <p id="tv-selection-help" class="selection-help">先提取，再排除。提取标签本身不保存；多个同名片段一起保留。排除多个标签时，用逗号分隔。</p>
           <p class="selection-status" role="status" aria-live="polite"></p><pre class="selection-preview" tabindex="0" aria-label="待保存原文预览"></pre>
         </section>
-        <div class="sheet-folder"><span class="sheet-folder-name">保存前，请先选择收藏文件夹。</span><button type="button" data-action="connect" class="text-button">选择 / 授权文件夹</button></div>
+        <div class="sheet-folder"><span class="sheet-folder-name" aria-live="polite">保存前，请先选择收藏文件夹。</span><button type="button" data-action="connect" class="text-button">选择 / 授权文件夹</button><button type="button" class="text-button directory-cancel" data-action="cancel-directory-load" hidden>取消读取</button></div>
         <p class="form-error" role="alert" hidden></p>
         <footer><button type="button" data-action="cancel-form" class="secondary">取消</button><button type="submit" class="primary submit-button">保存到文件夹</button></footer>
       </form>
@@ -1124,6 +1171,9 @@ class VaultUI {
     this.pendingDirectory = null;
     this.alive = true;
     this.connectionEpoch = 0;
+    this.directoryLoad = null;
+    this.directoryMemoryWrite = Promise.resolve();
+    this.directoryMemoryWarning = false;
     this.node = host.document.createElement('div');
     this.node.id = 'tavern-vault-root';
     this.node.dataset.version = VERSION;
@@ -1207,19 +1257,30 @@ class VaultUI {
 
   async restore() {
     const epoch = this.connectionEpoch;
+    const stillRestoring = () => this.alive && epoch === this.connectionEpoch;
     try {
       const directory = await this.memory.get();
-      if (!directory || !this.alive || epoch !== this.connectionEpoch) return;
+      if (!directory || !stillRestoring()) return;
       this.pendingDirectory = directory;
-      if (await directory.queryPermission({ mode: 'readwrite' }) === 'granted') {
-        await this.withBusy(async () => {
-          await this.storage.attach(directory, false);
+      const permission = await directory.queryPermission({ mode: 'readwrite' });
+      if (!stillRestoring()) return;
+      if (permission === 'granted') {
+        await this.withDirectoryLoad('正在读取上次的收藏文件夹…', async ({ controller }) => {
+          await this.storage.attach(directory, false, { signal: controller.signal });
+          controller.signal.throwIfAborted();
           this.pendingDirectory = null;
           this.notice('已从电脑文件夹读取收藏。');
         });
-      } else this.notice('已记住收藏文件夹。点击“重新授权”即可继续读取。');
-      this.render();
-    } catch { this.notice('可以重新选择收藏文件夹；磁盘上的收藏不受影响。'); }
+      } else {
+        this.notice('已记住收藏文件夹。点击“重新授权”即可继续读取。');
+        this.renderConnection();
+      }
+    } catch {
+      if (stillRestoring()) {
+        this.notice('浏览器暂时无法恢复上次的目录。请重新选择原收藏文件夹。', true);
+        this.renderConnection();
+      }
+    }
   }
 
   open(opener) {
@@ -1230,7 +1291,8 @@ class VaultUI {
   }
 
   close() {
-    if (this.busy) return;
+    if (this.busy || this.directoryLoad?.initializing) return;
+    this.cancelDirectoryLoad();
     this.setExpanded(false, false);
     this.$('.veil').hidden = true;
     this.cancelContentSearch(); this.query = ''; this.$('.search input').value = '';
@@ -1245,32 +1307,87 @@ class VaultUI {
   }
 
   async chooseDirectory(forcePicker = false) {
-    if (this.busy) return;
-    this.connectionEpoch++;
     const directory = this.pendingDirectory || this.storage.directory;
-    let selection;
-    try {
+    await this.withDirectoryLoad('请在浏览器中选择文件夹或完成授权…', async load => {
+      const { signal } = load.controller;
+      let chosen;
+      const reauthorize = !forcePicker && Boolean(directory);
       // Invoke the permission prompt/picker directly in the original click task.
-      if (!forcePicker && directory) {
-        selection = directory.requestPermission({ mode: 'readwrite' }).then(state => {
-          assert(state === 'granted', '文件夹授权未通过，收藏草稿仍保留。');
-          return directory;
-        });
+      if (reauthorize) {
+        const state = await directory.requestPermission({ mode: 'readwrite' });
+        signal.throwIfAborted();
+        assert(state === 'granted', '文件夹授权未通过，可以重试。');
+        chosen = directory;
       } else {
         assert(this.host.window.isSecureContext && typeof this.host.window.showDirectoryPicker === 'function',
           '当前环境不支持文件夹直读写。请用电脑 Chrome/Edge，并通过 localhost 或 HTTPS 打开酒馆。');
-        selection = this.host.window.showDirectoryPicker({ id: 'tavern-vault', mode: 'readwrite' });
+        chosen = await this.host.window.showDirectoryPicker({ id: 'tavern-vault', mode: 'readwrite' });
       }
-    } catch (error) { this.showError(error); return; }
-    await this.withBusy(async () => {
-      const chosen = await selection;
-      await this.storage.attach(chosen, true);
+      signal.throwIfAborted();
+      this.setDirectoryMessage('正在读取收藏索引…');
+      await this.storage.attach(chosen, !reauthorize, { signal, onInitialize: () => {
+        load.initializing = true;
+        this.setDirectoryMessage('正在创建收藏库…');
+        this.updateDisabled();
+      } });
+      signal.throwIfAborted();
       this.pendingDirectory = null;
+      this.directoryMemoryWarning = false;
+      this.readerKey = '';
       this.$('.form-error').hidden = true;
-      try { await this.memory.set(chosen); }
-      catch { this.notice('文件夹已连接；浏览器未能记住入口，下次请重新选择同一文件夹。'); this.render(); return; }
       this.notice(`已连接“${chosen.name}”，收藏直接保存在这个电脑文件夹。`);
+      this.rememberDirectory(chosen);
     });
+  }
+
+  rememberDirectory(directory) {
+    const active = () => this.alive && this.storage.directory === directory;
+    this.directoryMemoryWrite = this.directoryMemoryWrite.then(async () => {
+      if (!active()) return;
+      let failed = false;
+      try { await this.memory.set(directory); }
+      catch { failed = true; }
+      if (active()) {
+        this.directoryMemoryWarning = failed;
+        this.renderConnection();
+      }
+    });
+  }
+
+  setDirectoryMessage(message) {
+    this.directoryLoad.message = message;
+    this.notice(message);
+    this.renderConnection();
+  }
+
+  async withDirectoryLoad(message, action) {
+    if (this.busy || this.directoryLoad) return;
+    this.connectionEpoch++;
+    this.cancelContentSearch();
+    const load = { controller: new AbortController(), initializing: false, message: '' };
+    this.directoryLoad = load;
+    this.setDirectoryMessage(message);
+    this.updateDisabled();
+    try { await action(load); }
+    catch (error) {
+      if (this.alive && this.directoryLoad === load) this.showError(error);
+    } finally {
+      if (this.alive && this.directoryLoad === load) {
+        this.directoryLoad = null;
+        this.render();
+      }
+    }
+  }
+
+  cancelDirectoryLoad() {
+    const load = this.directoryLoad;
+    if (!load || load.initializing) return;
+    this.directoryLoad = null;
+    load.controller.abort();
+    this.notice('已取消读取文件夹。可以重新选择或授权。');
+    this.renderConnection();
+    this.updateDisabled();
+    if (this.visible) this.focusScope().querySelector('[data-action="connect"]:not([hidden]), [data-action="close"]')?.focus();
   }
 
   showError(error) {
@@ -1281,7 +1398,7 @@ class VaultUI {
   }
 
   async withBusy(action) {
-    if (this.busy) return;
+    if (this.busy || this.directoryLoad) return;
     this.cancelContentSearch();
     this.busy = true;
     this.$('.surface').setAttribute('aria-busy', 'true');
@@ -1296,9 +1413,21 @@ class VaultUI {
   }
 
   updateDisabled() {
-    this.root.querySelectorAll('button').forEach(button => { button.disabled = this.busy; });
-    this.$('.body-input').disabled = this.busy || this.mode !== 'content';
-    this.$('.submit-button').textContent = this.busy ? '正在处理…' : (this.mode === 'content' ? '确认保存到本地' : this.mode === 'category' ? '新建分类' : this.mode === 'edit' ? '保存整理' : '保存到文件夹');
+    const locked = this.busy || Boolean(this.directoryLoad);
+    this.root.querySelectorAll('button').forEach(button => {
+      const action = button.dataset.action;
+      if (action === 'cancel-directory-load') {
+        button.hidden = !this.directoryLoad || this.directoryLoad.initializing;
+        return;
+      }
+      if (['open', 'close'].includes(action)) {
+        button.disabled = this.busy || Boolean(this.directoryLoad?.initializing);
+        return;
+      }
+      button.disabled = locked;
+    });
+    this.$('.body-input').disabled = locked || this.mode !== 'content';
+    this.$('.submit-button').textContent = locked ? '正在处理…' : (this.mode === 'content' ? '确认保存到本地' : this.mode === 'category' ? '新建分类' : this.mode === 'edit' ? '保存整理' : '保存到文件夹');
   }
 
   async onClick(event) {
@@ -1338,9 +1467,11 @@ class VaultUI {
     if (action === 'close') this.close();
     if (action === 'connect') this.chooseDirectory(false);
     if (action === 'choose') this.chooseDirectory(true);
+    if (action === 'cancel-directory-load') this.cancelDirectoryLoad();
     if (action === 'refresh') {
-      this.withBusy(async () => {
-        await this.storage.load();
+      this.withDirectoryLoad('正在重新读取收藏索引…', async ({ controller }) => {
+        await this.storage.load({ signal: controller.signal });
+        controller.signal.throwIfAborted();
         this.readerKey = '';
         this.notice('已重新读取文件夹。');
       });
@@ -1427,7 +1558,8 @@ class VaultUI {
     }
     if (event.key === 'Escape') {
       event.preventDefault(); event.stopPropagation();
-      if (this.busy) return;
+      if (this.busy || this.directoryLoad?.initializing) return;
+      if (this.directoryLoad) { this.cancelDirectoryLoad(); return; }
       if (!this.$('.sheet-veil').hidden) this.hideForm();
       else if (!this.$('.number-veil').hidden) this.$('.number-veil').hidden = true;
       else if (this.$('.surface').classList.contains('expanded')) this.setExpanded(false);
@@ -1457,11 +1589,11 @@ class VaultUI {
   openContentEditor() { return this.openSavedForm('content'); }
 
   async openSavedForm(mode) {
-    if (this.busy || !this.visible || !this.selected || !this.$('.sheet-veil').hidden || !this.$('.number-veil').hidden) return;
+    if (this.busy || this.directoryLoad || !this.visible || !this.selected || !this.$('.sheet-veil').hidden || !this.$('.number-veil').hidden) return;
     const id = this.selectedId; const root = this.storage.directory; const epoch = ++this.formEpoch;
     try {
       const entry = await this.storage.openEntry(id);
-      if (!this.alive || !this.visible || epoch !== this.formEpoch || id !== this.selectedId || this.storage.directory !== root || this.busy) return;
+      if (!this.alive || !this.visible || epoch !== this.formEpoch || id !== this.selectedId || this.storage.directory !== root || this.busy || this.directoryLoad) return;
       this.showForm(mode, entry);
     } catch (error) { if (epoch === this.formEpoch && error.name !== 'AbortError') this.showError(error); }
   }
@@ -1599,11 +1731,11 @@ class VaultUI {
     const path = this.storage.previewPath(title, { entryId: this.mode === 'edit' ? this.draft.id : null,
       categoryId: this.$('.category-select').value,
       newCategory: this.$('.new-category-field').hidden ? '' : this.$('.new-category-input').value });
-    this.text('.file-hint', `本地原文：items/${path}`);
+    this.text('.file-hint', `预计保存到 items/${path}`);
   }
 
   async submitForm() {
-    if (this.busy) return;
+    if (this.busy || this.directoryLoad) return;
     if (this.mode === 'new') {
       this.updateSelection();
       if (this.selectionError) { this.showError(this.selectionError); return; }
@@ -1659,14 +1791,17 @@ class VaultUI {
     const directory = this.storage.directory || this.pendingDirectory;
     const connected = this.storage.connected;
     this.text('.folder-name', directory?.name || '还没有连接文件夹');
-    this.text('.folder-status', connected ? '直接保存到此电脑文件夹。' : directory ? '重新授权后继续读取原有收藏。' : '收藏会保存在你选择的电脑文件夹里。');
+    this.text('.folder-status', this.directoryLoad?.message || (connected
+      ? this.directoryMemoryWarning ? '已连接。浏览器未能记住目录，下次请重新选择。' : '直接保存到此电脑文件夹。'
+      : directory ? '重新授权后继续读取原有收藏。' : '收藏会保存在你选择的电脑文件夹里。'));
     this.text('.connect', directory ? '重新授权' : '选择收藏文件夹');
     this.$('.change-folder').hidden = !directory;
     this.$('[data-action="migrate"]').hidden = !connected || !this.storage.legacyCount;
     this.$('[data-action="retry-deletions"]').hidden = !connected || !this.storage.pendingDeleteCount;
     this.$('.connection-dot').classList.toggle('connected', connected);
-    this.text('.sheet-folder-name', connected ? `保存位置：${directory.name}` : '保存前，请先选择收藏文件夹。');
-    this.$('.sheet-folder button').textContent = directory ? '重新授权' : '选择文件夹';
+    this.text('.sheet-folder-name', this.directoryLoad?.message || (connected ? `保存位置：${directory.name}` : '保存前，请先选择收藏文件夹。'));
+    this.text('.sheet-folder [data-action="connect"]', directory ? '重新授权' : '选择文件夹');
+    this.$('.sheet-folder [data-action="connect"]').hidden = Boolean(this.directoryLoad);
     this.$('.reader-empty .primary').hidden = connected;
     this.text('.issue-count', this.storage.issues.length ? `${this.storage.issues.length} 条损坏或未完成记录已略过` : '');
     this.$('.issue-count').title = this.storage.issues.map(item => `${item.id}: ${item.message}`).join('\n');
@@ -1678,6 +1813,8 @@ class VaultUI {
     const nav = this.$('.categories');
     nav.replaceChildren();
     const categories = [{ id: '*', name: '全部收藏' }, ...(this.storage.meta?.categories || [{ id: UNFILED, name: '未分类' }])];
+    const counts = new Map([['*', this.storage.entries.length]]);
+    for (const entry of this.storage.entries) counts.set(entry.categoryId, (counts.get(entry.categoryId) || 0) + 1);
     if (!categories.some(category => category.id === this.category)) this.category = '*';
     for (const category of categories) {
       const button = this.host.document.createElement('button');
@@ -1692,7 +1829,7 @@ class VaultUI {
       name.textContent = category.name;
       const count = this.host.document.createElement('span');
       count.className = 'category-count';
-      count.textContent = this.storage.entries.filter(entry => category.id === '*' || entry.categoryId === category.id).length;
+      count.textContent = counts.get(category.id) || 0;
       button.append(symbol, name, count);
       nav.append(button);
     }
@@ -1714,7 +1851,7 @@ class VaultUI {
     }
     const list = this.$('.items');
     const scrollTop = list.scrollTop;
-    list.replaceChildren();
+    const rows = this.host.document.createDocumentFragment();
     if (!entries.length) {
       const empty = this.host.document.createElement('div');
       empty.className = 'list-empty';
@@ -1723,8 +1860,9 @@ class VaultUI {
       const text = this.host.document.createElement('p');
       text.textContent = query ? '换个关键词试试。' : this.storage.connected ? '点击楼层旁的“收藏”，或上方的“收藏楼层”。' : '先选择收藏文件夹，也可以连接已有收藏库。';
       empty.append(title, text);
-      list.append(empty);
+      rows.append(empty);
     }
+    const categoryNames = new Map((this.storage.meta?.categories || []).map(category => [category.id, category.name]));
     for (const entry of entries) {
       const row = this.host.document.createElement('div');
       row.setAttribute('role', 'listitem');
@@ -1736,15 +1874,16 @@ class VaultUI {
       const title = this.host.document.createElement('h3'); title.textContent = entry.title;
       const source = this.host.document.createElement('p'); source.className = 'item-source'; source.textContent = sourceLabel(entry.source);
       const excerpt = this.host.document.createElement('p'); excerpt.className = 'excerpt';
-      const categoryName = this.storage.meta?.categories.find(value => value.id === entry.categoryId)?.name || '分类已缺失';
+      const categoryName = categoryNames.get(entry.categoryId) || '分类已缺失';
       excerpt.textContent = `${categoryName} · ${entry.content.pages.length ? `${entry.content.pages.length} 个 HTML 页面` : '文字收藏'}`;
       const footer = this.host.document.createElement('div'); footer.className = 'item-footer';
       const type = this.host.document.createElement('span'); type.className = entry.content.pages.length ? 'type-tag html-tag' : 'type-tag';
       type.textContent = entry.content.pages.length ? 'HTML 页面' : '文字';
       const date = this.host.document.createElement('time'); date.dateTime = entry.savedAt;
-      date.textContent = new Date(entry.savedAt).toLocaleDateString('zh-CN', { month: 'short', day: 'numeric' });
-      footer.append(type, date); button.append(title, source, excerpt, footer); row.append(button); list.append(row);
+      date.textContent = listDateFormat.format(new Date(entry.savedAt));
+      footer.append(type, date); button.append(title, source, excerpt, footer); row.append(button); rows.append(row);
     }
+    list.replaceChildren(rows);
     list.scrollTop = scrollTop;
     this.renderReader();
   }
@@ -1809,6 +1948,7 @@ class VaultUI {
 
   destroy() {
     this.alive = false;
+    this.directoryLoad?.controller.abort();
     this.cancelContentSearch(); this.storage.releaseEntry();
     this.readerToken++;
     this.host.document.removeEventListener('focusin', this.focusGuard, true);
@@ -1866,5 +2006,5 @@ function onEnable() { startVault(); }
 function onDisable() { activeInstance?.destroy(); }
 function onDelete() { onDisable(); }
 
-configureVault(":host{--paper:#faf8f3;--white:#fffefa;--ink:#253b32;--muted:#778077;--line:#e5e6dd;--green:#274d3d;--green-dark:#1e3c31;--gold:#c6a776;--soft:#edf0e7;--danger:#a24439;font-family:Inter,\"PingFang SC\",\"Microsoft YaHei\",system-ui,sans-serif;font-size:14px;color:var(--ink);line-height:1.55;color-scheme:light}\n*{box-sizing:border-box} [hidden]{display:none!important} button,input,select{font:inherit} button{cursor:pointer} button:disabled{cursor:wait;opacity:.5} button{transition:background .14s,color .14s,border-color .14s} button,select{touch-action:manipulation} h1,h2,h3,p{margin:0} svg{width:19px;height:19px;flex:0 0 auto;vertical-align:middle} input,select{min-width:0;max-width:100%;color:var(--ink)} button:focus-visible,input:focus-visible,select:focus-visible,[tabindex]:focus-visible{outline:3px solid #b9a16e;outline-offset:3px} button{border:0} :host ::selection{background:#dce4cc;color:#203a2c}\n.launcher{position:fixed;right:25px;bottom:96px;pointer-events:auto;display:flex;align-items:center;gap:9px;min-height:45px;padding:10px 18px;background:var(--green-dark);color:#fffbee;border:1px solid #ffffff38;border-radius:14px;box-shadow:0 4px 22px #132b3438;font-size:14px;letter-spacing:.06em}.launcher:hover{background:#38644d}.launcher svg{width:22px;height:22px}\n.veil{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:24px;background:#11271f66;backdrop-filter:blur(7px);pointer-events:auto}.surface{position:relative;display:flex;flex-direction:column;width:min(1480px,96vw);height:min(890px,92dvh);min-height:300px;overflow:hidden;border:1px solid #fff8;border-radius:20px;background:var(--paper);box-shadow:0 20px 100px #0e211c55;animation:tv-enter .18s ease-out}.topbar{display:flex;align-items:center;justify-content:space-between;gap:18px;padding:22px 28px 20px;border-bottom:1px solid var(--line);flex:0 0 auto;background:var(--white)}.brand{display:flex;align-items:center;gap:13px;min-width:0}.brand-icon{display:grid;place-items:center;width:43px;height:47px;background:var(--green);color:#eee6cd;border-radius:10px}.brand-icon svg{width:27px;height:27px}.brand h1{font-family:\"Noto Serif SC\",\"Songti SC\",SimSun,serif;font-size:25px;letter-spacing:.13em;font-weight:600;line-height:1.25}.brand p{font-size:12px;color:var(--muted);margin-top:5px;letter-spacing:.02em}.top-actions{display:flex;gap:11px;align-items:center;flex-shrink:0}.icon-button{display:inline-flex;align-items:center;justify-content:center;background:transparent;color:#6b776d;width:36px;height:36px;border-radius:9px;flex:0 0 auto}.icon-button:hover{background:#e9ede5;color:var(--green-dark)}.soft{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid #dfe4d9;background:#edf0e8;padding:8px 13px;border-radius:9px;color:var(--green);font-weight:550}.soft:hover{background:#dfe7d8}.body{display:grid;grid-template-columns:207px 300px minmax(0,1fr);flex:1;min-height:0;overflow:hidden}.sidebar{display:flex;flex-direction:column;min-width:0;min-height:0;padding:26px 14px 17px;background:var(--green-dark);color:#f0efdc}.side-heading{display:flex;align-items:center;gap:9px;padding:0 14px 18px}.side-heading h2{font-size:13px;font-weight:500;letter-spacing:.08em;color:#d8dfd1}.count{display:inline-flex;align-items:center;justify-content:center;min-width:21px;height:21px;padding:0 5px;border-radius:7px;background:#ffffff13;color:#e1e7d7;font-size:11px}.categories{overflow:auto;min-height:64px;max-height:52%;scrollbar-width:thin}.category{width:100%;display:flex;align-items:center;gap:9px;padding:10px 12px;margin-bottom:4px;border-radius:8px;color:#bdcdbf;background:transparent;text-align:left;min-height:42px}.category svg{width:17px;height:17px}.category:hover{background:#ffffff0b;color:#fff9e9}.category.active{background:#f4f1dd1c;color:#f4e8c8;box-shadow:inset 2px 0 #c7ae7b}.category-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}.category-count{font-size:11px;color:#c4cebb}.add-category{display:flex;align-items:center;gap:9px;margin:6px 0 15px;padding:10px 12px;text-align:left;background:none;color:#bbcaba;font-size:12px}.add-category:hover{color:#fff3c8}.add-category svg{width:16px;height:16px}.folder-box{margin-top:auto;border-top:1px solid #ffffff1b;padding:22px 11px 0;color:#d4dfcd;min-width:0}.folder-icon{display:block;color:#cfb88b;margin-bottom:10px}.folder-icon svg{width:24px;height:24px}.folder-name{font-size:13px;font-weight:500;overflow-wrap:anywhere}.folder-status{font-size:11px;line-height:1.7;color:#a8bba9;margin-top:6px}.connect{width:100%;margin-top:15px;min-height:35px;padding:7px 8px;border:1px solid #819d7d66;border-radius:7px;background:#ffffff0c;color:#eef0df;font-size:12px}.connect:hover{background:#ffffff1a}.change-folder{display:block;margin:7px auto 0;padding:4px 8px;background:transparent;color:#b5c5b3;font-size:11px}.change-folder:hover{color:#fff0c5}.list-pane{display:flex;flex-direction:column;min-width:0;min-height:0;background:#f5f4ed;border-right:1px solid var(--line)}.list-heading{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:24px 21px 13px}.list-heading h2{font-size:16px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.result-count{font-size:11px;color:var(--muted);white-space:nowrap}.search{display:flex;gap:8px;align-items:center;background:var(--white);border:1px solid #e1e3d8;border-radius:9px;margin:0 17px 16px;padding:9px 11px;color:#8b9487}.search svg{width:16px;height:16px}.search input{border:0;background:transparent;outline:none!important;min-width:0;width:100%;font-size:12px}.search:focus-within{border-color:#8a9f7f;box-shadow:0 0 0 2px #a7b58a22}.search input::placeholder{color:#949a8e}.items{flex:1;overflow:auto;padding:0 11px 15px;scrollbar-width:thin;scrollbar-color:#c8cec0 transparent}.item{width:100%;display:block;border:1px solid transparent;padding:17px 14px 14px;margin-bottom:6px;border-radius:10px;background:transparent;color:var(--ink);text-align:left}.item:hover{background:#fffdf6}.item.selected{background:var(--white);border-color:#d4ddc9;box-shadow:0 2px 10px #2b4a3110}.item h3{font-size:14px;font-weight:600;line-height:1.6;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere}.item-source{color:#638167;font-size:11px;line-height:1.7;margin-top:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.excerpt{margin-top:9px;color:#8c9183;font-size:11px;line-height:1.85;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere}.item-footer{display:flex;justify-content:space-between;align-items:center;margin-top:15px;font-size:10px;color:#8b9385}.type-tag{color:#727d69;font-size:10px}.html-tag{color:#957c46}.html-tag:before{content:'◇';margin-right:4px}.list-empty{text-align:center;margin:48px 12px;color:#8b9487}.list-empty h3{font-size:13px;font-weight:500;color:#687662}.list-empty p{margin-top:9px;font-size:12px;line-height:1.8}.reader{min-width:0;min-height:0;position:relative;background:var(--white);overflow:hidden}.reader-empty{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:35px;text-align:center}.empty-illustration{position:relative;display:grid;place-items:center;width:106px;height:114px;border-radius:20px;background:#eff1e6;border:1px solid #e3e6d6;color:#8d9e7c;transform:rotate(-5deg);margin-bottom:35px}.empty-illustration:after{content:'';position:absolute;inset:9px -10px -9px 10px;border:1px solid #dde2d0;border-radius:20px;z-index:-1;transform:rotate(11deg)}.empty-illustration svg{width:40px;height:40px;stroke-width:1.1}.empty-illustration i{position:absolute;bottom:20px;width:30px;height:1px;background:#c3cdb5}.empty-illustration i:nth-child(2){bottom:15px;width:22px}.empty-illustration i:nth-child(3){bottom:10px;width:26px}.reader-empty h2{font-family:\"Noto Serif SC\",\"Songti SC\",SimSun,serif;font-size:23px;font-weight:500;color:#4f624c;letter-spacing:.04em}.reader-empty p{font-size:13px;line-height:2;color:#8a9383;margin-top:15px}.reader-empty .primary{margin-top:26px}.reader-filled{height:100%;min-height:0;display:flex;flex-direction:column}.reader-heading{padding:21px 30px 22px;flex:0 0 auto;border-bottom:1px solid #eeeee5}.reader-tools{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:15px;min-height:30px}.reader-category{font-size:11px;color:#818b70;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.reader-secondary{display:flex;gap:8px;align-items:center;margin-left:auto}.reader-secondary .icon-button{width:30px;height:30px}.reader-secondary svg{width:16px;height:16px}.reader-title{font-family:\"Noto Serif SC\",\"Songti SC\",SimSun,serif;font-weight:600;font-size:clamp(20px,2vw,28px);line-height:1.55;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden}.reader-origin{margin-top:11px;font-size:12px;color:#557b57;overflow-wrap:anywhere}.reader-date{margin-top:5px;font-size:11px;color:#8b9383;overflow-wrap:anywhere}.viewbar{display:flex;align-items:center;justify-content:space-between;padding:0 26px;border-bottom:1px solid var(--line);background:#fdfcf6;flex:0 0 auto;min-height:46px}.viewbar [role=tablist]{display:flex;gap:22px}.viewbar [role=tab]{font-size:12px;color:#8a9380;background:transparent;padding:13px 0 11px;border-bottom:2px solid transparent}.viewbar [role=tab][aria-selected=true]{color:var(--green);font-weight:600;border-color:#5e7e56}.viewbar [data-action=reload-page]{padding:4px 6px;color:#8c967f}.viewbar svg{width:15px;height:15px}.page-tools{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:10px 25px;background:#f7f7ef;border-bottom:1px solid #e8ebdf;color:#8a9380;font-size:11px;flex:0 0 auto}.page-tools label{display:flex;gap:8px;align-items:center;min-width:0}.page-tools select{max-width:240px;border:0;background:transparent;color:#5b7351;font-size:11px;outline-offset:2px;padding:2px 14px 2px 0}.content{flex:1;min-width:0;min-height:0;overflow:auto;background:var(--white)}.content iframe{display:block;border:0;background:#fff;width:100%;height:100%;min-height:150px;color-scheme:light}.original-view{padding:26px 30px}.content pre{font:13px/2 ui-monospace,SFMono-Regular,Consolas,\"Microsoft YaHei\",monospace;white-space:pre-wrap;overflow-wrap:anywhere;color:#48513e;margin:0}.source-view{padding:25px 30px}.source-view dl{display:grid;grid-template-columns:100px minmax(0,1fr);gap:0;margin:0;font-size:12px}.source-view dt,.source-view dd{margin:0;padding:12px 0;border-bottom:1px solid #eeeee5;overflow-wrap:anywhere}.source-view dt{color:#92987e}.source-view dd{color:#4b6548}.source-note{margin-top:25px;font-size:12px;line-height:1.9;color:#879078}.loading,.read-error{padding:28px;color:#879078;font-size:13px}.read-error{color:var(--danger)}.page-notes{padding:10px 23px;background:#f5f2e7;border-top:1px solid #e9e3ce;font-size:11px;line-height:1.7;color:#87764e;max-height:88px;overflow:auto;flex:0 0 auto}.statusbar{display:flex;align-items:center;gap:8px;min-height:35px;padding:8px 23px;background:#f2f3ea;border-top:1px solid #dfe4d5;font-size:11px;color:#78876b;flex:0 0 auto}.connection-dot{width:6px;height:6px;border-radius:50%;background:#acb39d;flex:0 0 auto}.connection-dot.connected{background:#73935d}.notice{min-width:0;overflow-wrap:anywhere}.issue-count{font-size:10px;margin-left:auto;color:#9c7946;max-width:35%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.is-error{color:var(--danger)}.text-button{display:inline-flex;align-items:center;justify-content:center;gap:5px;background:transparent;color:#6c805d;padding:6px 1px;font-size:12px}.text-button:hover{color:#2c543c}.text-button svg{width:15px;height:15px}.primary,.secondary{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:40px;padding:9px 19px;font-size:13px;border:1px solid transparent;border-radius:8px}.primary{background:var(--green);color:#fcf9eb}.primary:hover{background:#376348}.secondary{background:#f4f3eb;border-color:#dfe3d5;color:#778568}.secondary:hover{background:#e9ecdf}.sheet-veil,.number-veil{position:absolute;inset:0;z-index:4;display:flex;align-items:center;justify-content:center;background:#18352670;backdrop-filter:blur(3px);padding:24px}.sheet,.number-sheet{width:min(100%,510px);max-height:100%;overflow:auto;padding:27px 30px 23px;background:var(--white);border:1px solid #fff7;border-radius:17px;box-shadow:0 15px 60px #132d2f35;animation:tv-enter .16s ease-out}.sheet>header{display:flex;align-items:center;gap:12px;margin-bottom:22px}.sheet>header>.icon-button{margin-left:auto;align-self:flex-start}.sheet h2,.number-sheet h2{font-family:\"Noto Serif SC\",\"Songti SC\",SimSun,serif;font-size:23px;font-weight:600;letter-spacing:.04em}.sheet-intro{font-size:11px;color:#8a9482;margin-top:5px}.sheet-symbol{width:42px;height:46px;border:1px solid #e3e6d7;border-radius:11px;background:#f0f2e6;color:#879871;display:grid;place-items:center;flex:0 0 auto}.sheet-symbol svg{width:24px;height:24px;stroke-width:1.3}.draft-source{font-size:13px;color:#52764b;background:#edf0e5;border:1px solid #e3e7d8;padding:13px 15px 4px;border-radius:8px 8px 0 0;overflow-wrap:anywhere}.draft-summary{font-size:11px;color:#889579;background:#edf0e5;border:1px solid #e3e7d8;border-top:0;padding:3px 15px 12px;border-radius:0 0 8px 8px;margin-bottom:22px;overflow-wrap:anywhere}.field{display:flex;flex-direction:column;gap:8px;font-size:12px;font-weight:500;color:#65765a;margin-bottom:17px}.field input,.field select{width:100%;min-height:42px;padding:10px 12px;border:1px solid #dce2d1;border-radius:7px;background:#fffefa;color:#3b5437;font-size:13px;outline-offset:2px}.field input::placeholder{color:#a2a992}.category-fields{position:relative;margin-bottom:17px}.category-fields>.field:first-child{margin-bottom:3px}.new-category-toggle{margin-left:auto;display:flex;font-size:11px;padding:8px 0}.new-category-field{margin-top:7px;margin-bottom:10px}.sheet-folder{display:flex;align-items:center;justify-content:space-between;gap:8px;border-top:1px dashed #dfe5d4;border-bottom:1px dashed #dfe5d4;padding:10px 0;color:#859278;font-size:11px;overflow-wrap:anywhere}.sheet-folder-name{min-width:0}.sheet-folder button{white-space:nowrap;font-size:11px}.sheet>footer,.number-sheet footer{display:flex;justify-content:flex-end;gap:10px;padding-top:23px}.form-error,.floor-error{margin-top:13px;border-radius:7px;padding:10px 12px;color:var(--danger);background:#faf0e9;font-size:12px;line-height:1.8}.number-sheet{max-width:420px}.number-sheet>p{font-size:12px;color:#87927b;line-height:1.8;margin:12px 0 23px}.number-sheet .floor-input{font-size:16px}.back-list{display:none}\n@keyframes tv-enter{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}\n@media(min-width:1500px){.body{grid-template-columns:225px 320px minmax(0,1fr)}.reader-heading{padding-inline:38px}.topbar{padding-inline:30px}.sidebar{padding-inline:17px}}\n@media(max-width:1050px){.body{grid-template-columns:175px 250px minmax(0,1fr)}.sidebar{padding-inline:9px}.reader-heading{padding-inline:22px}.topbar{padding:17px 22px}.brand p{font-size:11px}.reader-title{font-size:21px}.viewbar{padding-inline:20px}.viewbar [role=tablist]{gap:15px}.page-tools{padding-inline:20px}.list-heading{padding-inline:17px}.search{margin-inline:12px}.item{padding:14px 11px}.items{padding-inline:7px}.brand h1{font-size:23px}}\n@media(max-width:820px){.veil{padding:12px}.surface{width:100%;height:94dvh;border-radius:15px}.body{grid-template-columns:175px minmax(0,1fr)}.reader{display:none}.has-selection .body{grid-template-columns:minmax(0,1fr)}.has-selection .sidebar,.has-selection .list-pane{display:none}.has-selection .reader{display:block}.back-list{display:inline-flex}.list-pane{border-right:0}.list-heading{padding:23px 25px 15px}.items{padding-inline:15px}.search{margin-inline:24px}.item{padding:20px}.excerpt{-webkit-line-clamp:2}.brand p{display:none}.topbar{padding:15px 19px}.brand-icon{width:36px;height:39px}.brand-icon svg{width:23px;height:23px}.brand h1{font-size:23px}.top-actions{gap:5px}.reader-heading{padding:15px 26px 22px}.reader-tools{margin-bottom:10px}.reader-title{font-size:25px}.folder-status{font-size:12px}.connect{min-height:40px}.statusbar{padding-inline:17px}.category{min-height:44px}}\n@media(max-width:480px){.veil{padding:0}.surface{height:100dvh;border-radius:0;border:0}.topbar{padding:13px 14px;gap:5px}.brand{gap:9px}.brand-icon{width:32px;height:36px;border-radius:8px}.brand h1{font-size:21px;letter-spacing:.08em}.soft{gap:3px;padding:8px;font-size:12px;min-height:36px}.top-actions{gap:2px}.top-actions .icon-button{width:32px}.body{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}.sidebar{display:grid;grid-template-columns:minmax(0,1fr) auto;padding:10px 14px;gap:4px;max-height:145px}.side-heading{display:none}.categories{display:flex;gap:5px;max-height:none;min-height:44px;overflow-x:auto;scrollbar-width:none}.category{width:auto;min-width:100px;padding:8px 10px;margin:0;font-size:12px}.category.active{box-shadow:inset 0 -2px #c7ae7b}.category-name{max-width:90px}.category-count{margin-left:1px}.category>span:first-child{display:none}.add-category{margin:0;padding:10px 3px;font-size:11px;white-space:nowrap}.folder-box{grid-column:1/-1;display:flex;align-items:center;gap:10px;padding:8px 0 0;margin:0;border-top-color:#ffffff14}.folder-icon,.folder-status,.change-folder{display:none}.folder-name{flex:1;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.connect{width:auto;padding:5px 11px;min-height:32px;margin:0;font-size:11px}.list-heading{padding:18px 20px 12px}.search{margin:0 20px 14px}.search input{font-size:13px}.items{padding-inline:10px}.item{padding:16px 14px;margin-bottom:5px}.item h3{font-size:15px}.item-source,.excerpt{font-size:12px}.has-selection .body{grid-template-rows:minmax(0,1fr)}.reader-heading{padding:12px 20px 18px}.reader-title{font-size:24px}.reader-date{font-size:11px}.reader-origin{font-size:12px}.viewbar{padding-inline:20px}.viewbar [role=tab]{font-size:13px}.content pre{font-size:13px}.original-view,.source-view{padding:22px 20px}.source-view dl{grid-template-columns:88px minmax(0,1fr)}.source-view dt,.source-view dd{font-size:12px}.page-tools{padding-inline:20px}.statusbar{font-size:10px;min-height:33px;padding:7px 14px;align-items:flex-start}.connection-dot{margin-top:5px}.issue-count{display:none}.sheet-veil,.number-veil{padding:14px}.sheet,.number-sheet{padding:23px 20px 20px;border-radius:14px}.sheet h2{font-size:22px}.sheet-intro{font-size:11px}.sheet>header{gap:9px}.sheet-symbol{width:34px;height:40px}.sheet-folder{align-items:flex-start}.sheet-folder button{font-size:11px}.reader-empty{padding:25px}.reader-empty h2{font-size:21px}.reader-empty p{font-size:12px}.launcher{right:16px;bottom:85px}}\n@media(max-height:550px){.surface{height:98dvh}.veil{padding:6px}.topbar{padding-block:10px}.brand p{display:none}.sidebar{padding-top:16px}.folder-box{padding-top:12px}.folder-icon,.folder-status{display:none}.reader-heading{padding-top:9px;padding-bottom:11px}.reader-tools{margin-bottom:5px}.reader-date{margin-top:2px}.reader-title{-webkit-line-clamp:2;font-size:20px}.sheet-veil,.number-veil{padding:9px}.sheet{padding:18px 22px}.sheet>header{margin-bottom:12px}.draft-summary{margin-bottom:12px}.field{margin-bottom:11px}.sheet>footer{padding-top:14px}}\n@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}\n\n.sheet{padding-bottom:0}.sheet>footer{position:sticky;bottom:0;z-index:1;padding:16px 0 20px;margin-top:12px;background:var(--white);border-top:1px solid var(--line)}.selection-fields{margin:18px 0;padding:16px;background:#f1f3e9;border:1px solid #dce2cf;border-radius:10px;min-width:0}.selection-heading{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}.selection-heading h3{margin:0;font-size:13px;color:#476041}.selection-heading span,.selection-help{font-size:11px;color:#76806b}.selection-inputs{display:grid;grid-template-columns:1fr 1fr;gap:12px}.selection-inputs .field{margin:12px 0 0}.selection-help{line-height:1.7;margin:10px 0}.selection-status{font-size:12px;color:#5a704b;margin:10px 0}.selection-status.invalid{color:#a34b3e}.selection-preview{max-height:125px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#fffef7;border:1px solid #e0e3d5;border-radius:6px;padding:12px;margin:0;font:12px/1.75 ui-monospace,Consolas,monospace;color:#56634d;min-width:0}.selection-inputs input{font-family:ui-monospace,Consolas,monospace}.selection-fields[hidden]{display:none}@media(max-width:560px){.selection-inputs{grid-template-columns:1fr;gap:0}.selection-fields{padding:12px}.selection-preview{max-height:100px}}\n\n.content-editor{width:min(100%,850px)}.editor-fields{min-width:0}.editor-help{font-size:12px;line-height:1.9;color:#7c856e;margin:0 0 14px;padding:12px 14px;background:#f1f3e9;border:1px solid #e0e5d5;border-radius:8px}.field textarea{width:100%;min-width:0;min-height:260px;height:38dvh;resize:vertical;padding:15px;border:1px solid #ccd7c0;border-radius:8px;background:#fffefa;color:#3b5437;font:13px/1.85 ui-monospace,Consolas,\"Microsoft YaHei\",monospace;tab-size:2;outline-offset:2px;white-space:pre-wrap;overflow-wrap:anywhere}.editor-state{font-size:12px;color:#7a876e;margin:0 0 12px}.cleanup-note{display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:11px;color:#9a6b36;margin-top:10px}.reader-title{cursor:text}.reader-secondary{flex-wrap:wrap;justify-content:flex-end}.editor-fields[hidden],.cleanup-note[hidden]{display:none}@media(max-width:480px){.field textarea{min-height:220px;font-size:12px;height:34dvh}.content-editor .draft-summary{margin-bottom:15px}.editor-help{font-size:11px}.reader-secondary{gap:9px}.reader-tools{gap:8px;flex-wrap:wrap}}\n\n.expanded .reader-heading,.expanded .viewbar,.expanded .page-tools,.expanded .page-notes{display:none}.restore-reader{position:absolute;top:12px;right:12px;z-index:2;display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:34px;padding:7px 12px;border:1px solid #ced9c5;border-radius:9px;background:#fffef7ed;color:var(--green-dark);font-size:12px;box-shadow:0 3px 15px #1c38221a}.restore-reader[hidden]{display:none}.restore-reader svg{width:15px;height:15px}.restore-reader:hover{background:#fffef7;box-shadow:0 4px 17px #1c38222b}.expanded .content{min-height:0;flex:1}.expanded .original-view,.expanded .source-view{padding:24px 30px}@media(max-width:480px){.restore-reader{top:10px;right:10px}.expanded .original-view,.expanded .source-view{padding:20px}}\n\n.file-hint{font-size:11px;font-weight:400;line-height:1.7;color:#879078;overflow-wrap:anywhere}\n\n.reader-title-row{display:flex;align-items:baseline;gap:8px 16px;flex-wrap:wrap}.reader-title-row .reader-title{flex:0 1 auto}.reader-title-row .reader-origin{font-size:11px;line-height:1.8;color:#879078;margin:0;flex:1 1 220px}.danger-button{color:#a05d51}.danger-button:hover{color:#973f34}.reader-secondary{gap:9px}\n\n.search-content-button{flex:0 0 auto;font-size:11px;white-space:nowrap;padding:3px 1px}.search-status{font-size:11px;line-height:1.7;color:var(--muted);padding:0 18px 12px;overflow-wrap:anywhere}.search:has(+.search-status:not([hidden])){margin-bottom:8px}\n");
+configureVault(":host{--paper:#faf8f3;--white:#fffefa;--ink:#253b32;--muted:#778077;--line:#e5e6dd;--green:#274d3d;--green-dark:#1e3c31;--gold:#c6a776;--soft:#edf0e7;--danger:#a24439;font-family:Inter,\"PingFang SC\",\"Microsoft YaHei\",system-ui,sans-serif;font-size:14px;color:var(--ink);line-height:1.55;color-scheme:light}\n*{box-sizing:border-box} [hidden]{display:none!important} button,input,select{font:inherit} button{cursor:pointer} button:disabled{cursor:wait;opacity:.5} button{transition:background .14s,color .14s,border-color .14s} button,select{touch-action:manipulation} h1,h2,h3,p{margin:0} svg{width:19px;height:19px;flex:0 0 auto;vertical-align:middle} input,select{min-width:0;max-width:100%;color:var(--ink)} button:focus-visible,input:focus-visible,select:focus-visible,[tabindex]:focus-visible{outline:3px solid #b9a16e;outline-offset:3px} button{border:0} :host ::selection{background:#dce4cc;color:#203a2c}\n.launcher{position:fixed;right:25px;bottom:96px;pointer-events:auto;display:flex;align-items:center;gap:9px;min-height:45px;padding:10px 18px;background:var(--green-dark);color:#fffbee;border:1px solid #ffffff38;border-radius:14px;box-shadow:0 4px 22px #132b3438;font-size:14px;letter-spacing:.06em}.launcher:hover{background:#38644d}.launcher svg{width:22px;height:22px}\n.veil{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:24px;background:#11271f66;backdrop-filter:blur(7px);pointer-events:auto}.surface{position:relative;display:flex;flex-direction:column;width:min(1480px,96vw);height:min(890px,92dvh);min-height:300px;overflow:hidden;border:1px solid #fff8;border-radius:20px;background:var(--paper);box-shadow:0 20px 100px #0e211c55;animation:tv-enter .18s ease-out}.topbar{display:flex;align-items:center;justify-content:space-between;gap:18px;padding:22px 28px 20px;border-bottom:1px solid var(--line);flex:0 0 auto;background:var(--white)}.brand{display:flex;align-items:center;gap:13px;min-width:0}.brand-icon{display:grid;place-items:center;width:43px;height:47px;background:var(--green);color:#eee6cd;border-radius:10px}.brand-icon svg{width:27px;height:27px}.brand h1{font-family:\"Noto Serif SC\",\"Songti SC\",SimSun,serif;font-size:25px;letter-spacing:.13em;font-weight:600;line-height:1.25}.brand p{font-size:12px;color:var(--muted);margin-top:5px;letter-spacing:.02em}.top-actions{display:flex;gap:11px;align-items:center;flex-shrink:0}.icon-button{display:inline-flex;align-items:center;justify-content:center;background:transparent;color:#6b776d;width:36px;height:36px;border-radius:9px;flex:0 0 auto}.icon-button:hover{background:#e9ede5;color:var(--green-dark)}.soft{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:1px solid #dfe4d9;background:#edf0e8;padding:8px 13px;border-radius:9px;color:var(--green);font-weight:550}.soft:hover{background:#dfe7d8}.body{display:grid;grid-template-columns:207px 300px minmax(0,1fr);flex:1;min-height:0;overflow:hidden}.sidebar{display:flex;flex-direction:column;min-width:0;min-height:0;padding:26px 14px 17px;background:var(--green-dark);color:#f0efdc}.side-heading{display:flex;align-items:center;gap:9px;padding:0 14px 18px}.side-heading h2{font-size:13px;font-weight:500;letter-spacing:.08em;color:#d8dfd1}.count{display:inline-flex;align-items:center;justify-content:center;min-width:21px;height:21px;padding:0 5px;border-radius:7px;background:#ffffff13;color:#e1e7d7;font-size:11px}.categories{overflow:auto;min-height:64px;max-height:52%;scrollbar-width:thin}.category{width:100%;display:flex;align-items:center;gap:9px;padding:10px 12px;margin-bottom:4px;border-radius:8px;color:#bdcdbf;background:transparent;text-align:left;min-height:42px}.category svg{width:17px;height:17px}.category:hover{background:#ffffff0b;color:#fff9e9}.category.active{background:#f4f1dd1c;color:#f4e8c8;box-shadow:inset 2px 0 #c7ae7b}.category-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}.category-count{font-size:11px;color:#c4cebb}.add-category{display:flex;align-items:center;gap:9px;margin:6px 0 15px;padding:10px 12px;text-align:left;background:none;color:#bbcaba;font-size:12px}.add-category:hover{color:#fff3c8}.add-category svg{width:16px;height:16px}.folder-box{margin-top:auto;border-top:1px solid #ffffff1b;padding:22px 11px 0;color:#d4dfcd;min-width:0}.folder-icon{display:block;color:#cfb88b;margin-bottom:10px}.folder-icon svg{width:24px;height:24px}.folder-name{font-size:13px;font-weight:500;overflow-wrap:anywhere}.folder-status{font-size:11px;line-height:1.7;color:#a8bba9;margin-top:6px}.connect{width:100%;margin-top:15px;min-height:35px;padding:7px 8px;border:1px solid #819d7d66;border-radius:7px;background:#ffffff0c;color:#eef0df;font-size:12px}.connect:hover{background:#ffffff1a}.change-folder{display:block;margin:7px auto 0;padding:4px 8px;background:transparent;color:#b5c5b3;font-size:11px}.change-folder:hover{color:#fff0c5}.list-pane{display:flex;flex-direction:column;min-width:0;min-height:0;background:#f5f4ed;border-right:1px solid var(--line)}.list-heading{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:24px 21px 13px}.list-heading h2{font-size:16px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.result-count{font-size:11px;color:var(--muted);white-space:nowrap}.search{display:flex;gap:8px;align-items:center;background:var(--white);border:1px solid #e1e3d8;border-radius:9px;margin:0 17px 16px;padding:9px 11px;color:#8b9487}.search svg{width:16px;height:16px}.search input{border:0;background:transparent;outline:none!important;min-width:0;width:100%;font-size:12px}.search:focus-within{border-color:#8a9f7f;box-shadow:0 0 0 2px #a7b58a22}.search input::placeholder{color:#949a8e}.items{flex:1;overflow:auto;padding:0 11px 15px;scrollbar-width:thin;scrollbar-color:#c8cec0 transparent}.item{width:100%;display:block;border:1px solid transparent;padding:17px 14px 14px;margin-bottom:6px;border-radius:10px;background:transparent;color:var(--ink);text-align:left}.item:hover{background:#fffdf6}.item.selected{background:var(--white);border-color:#d4ddc9;box-shadow:0 2px 10px #2b4a3110}.item h3{font-size:14px;font-weight:600;line-height:1.6;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere}.item-source{color:#638167;font-size:11px;line-height:1.7;margin-top:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.excerpt{margin-top:9px;color:#8c9183;font-size:11px;line-height:1.85;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere}.item-footer{display:flex;justify-content:space-between;align-items:center;margin-top:15px;font-size:10px;color:#8b9385}.type-tag{color:#727d69;font-size:10px}.html-tag{color:#957c46}.html-tag:before{content:'◇';margin-right:4px}.list-empty{text-align:center;margin:48px 12px;color:#8b9487}.list-empty h3{font-size:13px;font-weight:500;color:#687662}.list-empty p{margin-top:9px;font-size:12px;line-height:1.8}.reader{min-width:0;min-height:0;position:relative;background:var(--white);overflow:hidden}.reader-empty{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:35px;text-align:center}.empty-illustration{position:relative;display:grid;place-items:center;width:106px;height:114px;border-radius:20px;background:#eff1e6;border:1px solid #e3e6d6;color:#8d9e7c;transform:rotate(-5deg);margin-bottom:35px}.empty-illustration:after{content:'';position:absolute;inset:9px -10px -9px 10px;border:1px solid #dde2d0;border-radius:20px;z-index:-1;transform:rotate(11deg)}.empty-illustration svg{width:40px;height:40px;stroke-width:1.1}.empty-illustration i{position:absolute;bottom:20px;width:30px;height:1px;background:#c3cdb5}.empty-illustration i:nth-child(2){bottom:15px;width:22px}.empty-illustration i:nth-child(3){bottom:10px;width:26px}.reader-empty h2{font-family:\"Noto Serif SC\",\"Songti SC\",SimSun,serif;font-size:23px;font-weight:500;color:#4f624c;letter-spacing:.04em}.reader-empty p{font-size:13px;line-height:2;color:#8a9383;margin-top:15px}.reader-empty .primary{margin-top:26px}.reader-filled{height:100%;min-height:0;display:flex;flex-direction:column}.reader-heading{padding:21px 30px 22px;flex:0 0 auto;border-bottom:1px solid #eeeee5}.reader-tools{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:15px;min-height:30px}.reader-category{font-size:11px;color:#818b70;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.reader-secondary{display:flex;gap:8px;align-items:center;margin-left:auto}.reader-secondary .icon-button{width:30px;height:30px}.reader-secondary svg{width:16px;height:16px}.reader-title{font-family:\"Noto Serif SC\",\"Songti SC\",SimSun,serif;font-weight:600;font-size:clamp(20px,2vw,28px);line-height:1.55;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden}.reader-origin{margin-top:11px;font-size:12px;color:#557b57;overflow-wrap:anywhere}.reader-date{margin-top:5px;font-size:11px;color:#8b9383;overflow-wrap:anywhere}.viewbar{display:flex;align-items:center;justify-content:space-between;padding:0 26px;border-bottom:1px solid var(--line);background:#fdfcf6;flex:0 0 auto;min-height:46px}.viewbar [role=tablist]{display:flex;gap:22px}.viewbar [role=tab]{font-size:12px;color:#8a9380;background:transparent;padding:13px 0 11px;border-bottom:2px solid transparent}.viewbar [role=tab][aria-selected=true]{color:var(--green);font-weight:600;border-color:#5e7e56}.viewbar [data-action=reload-page]{padding:4px 6px;color:#8c967f}.viewbar svg{width:15px;height:15px}.page-tools{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:10px 25px;background:#f7f7ef;border-bottom:1px solid #e8ebdf;color:#8a9380;font-size:11px;flex:0 0 auto}.page-tools label{display:flex;gap:8px;align-items:center;min-width:0}.page-tools select{max-width:240px;border:0;background:transparent;color:#5b7351;font-size:11px;outline-offset:2px;padding:2px 14px 2px 0}.content{flex:1;min-width:0;min-height:0;overflow:auto;background:var(--white)}.content iframe{display:block;border:0;background:#fff;width:100%;height:100%;min-height:150px;color-scheme:light}.original-view{padding:26px 30px}.content pre{font:13px/2 ui-monospace,SFMono-Regular,Consolas,\"Microsoft YaHei\",monospace;white-space:pre-wrap;overflow-wrap:anywhere;color:#48513e;margin:0}.source-view{padding:25px 30px}.source-view dl{display:grid;grid-template-columns:100px minmax(0,1fr);gap:0;margin:0;font-size:12px}.source-view dt,.source-view dd{margin:0;padding:12px 0;border-bottom:1px solid #eeeee5;overflow-wrap:anywhere}.source-view dt{color:#92987e}.source-view dd{color:#4b6548}.source-note{margin-top:25px;font-size:12px;line-height:1.9;color:#879078}.loading,.read-error{padding:28px;color:#879078;font-size:13px}.read-error{color:var(--danger)}.page-notes{padding:10px 23px;background:#f5f2e7;border-top:1px solid #e9e3ce;font-size:11px;line-height:1.7;color:#87764e;max-height:88px;overflow:auto;flex:0 0 auto}.statusbar{display:flex;align-items:center;gap:8px;min-height:35px;padding:8px 23px;background:#f2f3ea;border-top:1px solid #dfe4d5;font-size:11px;color:#78876b;flex:0 0 auto}.connection-dot{width:6px;height:6px;border-radius:50%;background:#acb39d;flex:0 0 auto}.connection-dot.connected{background:#73935d}.notice{min-width:0;overflow-wrap:anywhere}.issue-count{font-size:10px;margin-left:auto;color:#9c7946;max-width:35%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.is-error{color:var(--danger)}.text-button{display:inline-flex;align-items:center;justify-content:center;gap:5px;background:transparent;color:#6c805d;padding:6px 1px;font-size:12px}.text-button:hover{color:#2c543c}.text-button svg{width:15px;height:15px}.primary,.secondary{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:40px;padding:9px 19px;font-size:13px;border:1px solid transparent;border-radius:8px}.primary{background:var(--green);color:#fcf9eb}.primary:hover{background:#376348}.secondary{background:#f4f3eb;border-color:#dfe3d5;color:#778568}.secondary:hover{background:#e9ecdf}.sheet-veil,.number-veil{position:absolute;inset:0;z-index:4;display:flex;align-items:center;justify-content:center;background:#18352670;backdrop-filter:blur(3px);padding:24px}.sheet,.number-sheet{width:min(100%,510px);max-height:100%;overflow:auto;padding:27px 30px 23px;background:var(--white);border:1px solid #fff7;border-radius:17px;box-shadow:0 15px 60px #132d2f35;animation:tv-enter .16s ease-out}.sheet>header{display:flex;align-items:center;gap:12px;margin-bottom:22px}.sheet>header>.icon-button{margin-left:auto;align-self:flex-start}.sheet h2,.number-sheet h2{font-family:\"Noto Serif SC\",\"Songti SC\",SimSun,serif;font-size:23px;font-weight:600;letter-spacing:.04em}.sheet-intro{font-size:11px;color:#8a9482;margin-top:5px}.sheet-symbol{width:42px;height:46px;border:1px solid #e3e6d7;border-radius:11px;background:#f0f2e6;color:#879871;display:grid;place-items:center;flex:0 0 auto}.sheet-symbol svg{width:24px;height:24px;stroke-width:1.3}.draft-source{font-size:13px;color:#52764b;background:#edf0e5;border:1px solid #e3e7d8;padding:13px 15px 4px;border-radius:8px 8px 0 0;overflow-wrap:anywhere}.draft-summary{font-size:11px;color:#889579;background:#edf0e5;border:1px solid #e3e7d8;border-top:0;padding:3px 15px 12px;border-radius:0 0 8px 8px;margin-bottom:22px;overflow-wrap:anywhere}.field{display:flex;flex-direction:column;gap:8px;font-size:12px;font-weight:500;color:#65765a;margin-bottom:17px}.field input,.field select{width:100%;min-height:42px;padding:10px 12px;border:1px solid #dce2d1;border-radius:7px;background:#fffefa;color:#3b5437;font-size:13px;outline-offset:2px}.field input::placeholder{color:#a2a992}.category-fields{position:relative;margin-bottom:17px}.category-fields>.field:first-child{margin-bottom:3px}.new-category-toggle{margin-left:auto;display:flex;font-size:11px;padding:8px 0}.new-category-field{margin-top:7px;margin-bottom:10px}.sheet-folder{display:flex;align-items:center;justify-content:space-between;gap:8px;border-top:1px dashed #dfe5d4;border-bottom:1px dashed #dfe5d4;padding:10px 0;color:#859278;font-size:11px;overflow-wrap:anywhere}.sheet-folder-name{min-width:0}.sheet-folder button{white-space:nowrap;font-size:11px}.sheet>footer,.number-sheet footer{display:flex;justify-content:flex-end;gap:10px;padding-top:23px}.form-error,.floor-error{margin-top:13px;border-radius:7px;padding:10px 12px;color:var(--danger);background:#faf0e9;font-size:12px;line-height:1.8}.number-sheet{max-width:420px}.number-sheet>p{font-size:12px;color:#87927b;line-height:1.8;margin:12px 0 23px}.number-sheet .floor-input{font-size:16px}.back-list{display:none}\n@keyframes tv-enter{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}\n@media(min-width:1500px){.body{grid-template-columns:225px 320px minmax(0,1fr)}.reader-heading{padding-inline:38px}.topbar{padding-inline:30px}.sidebar{padding-inline:17px}}\n@media(max-width:1050px){.body{grid-template-columns:175px 250px minmax(0,1fr)}.sidebar{padding-inline:9px}.reader-heading{padding-inline:22px}.topbar{padding:17px 22px}.brand p{font-size:11px}.reader-title{font-size:21px}.viewbar{padding-inline:20px}.viewbar [role=tablist]{gap:15px}.page-tools{padding-inline:20px}.list-heading{padding-inline:17px}.search{margin-inline:12px}.item{padding:14px 11px}.items{padding-inline:7px}.brand h1{font-size:23px}}\n@media(max-width:820px){.veil{padding:12px}.surface{width:100%;height:94dvh;border-radius:15px}.body{grid-template-columns:175px minmax(0,1fr)}.reader{display:none}.has-selection .body{grid-template-columns:minmax(0,1fr)}.has-selection .sidebar,.has-selection .list-pane{display:none}.has-selection .reader{display:block}.back-list{display:inline-flex}.list-pane{border-right:0}.list-heading{padding:23px 25px 15px}.items{padding-inline:15px}.search{margin-inline:24px}.item{padding:20px}.excerpt{-webkit-line-clamp:2}.brand p{display:none}.topbar{padding:15px 19px}.brand-icon{width:36px;height:39px}.brand-icon svg{width:23px;height:23px}.brand h1{font-size:23px}.top-actions{gap:5px}.reader-heading{padding:15px 26px 22px}.reader-tools{margin-bottom:10px}.reader-title{font-size:25px}.folder-status{font-size:12px}.connect{min-height:40px}.statusbar{padding-inline:17px}.category{min-height:44px}}\n@media(max-width:480px){.veil{padding:0}.surface{height:100dvh;border-radius:0;border:0}.topbar{padding:13px 14px;gap:5px}.brand{gap:9px}.brand-icon{width:32px;height:36px;border-radius:8px}.brand h1{font-size:21px;letter-spacing:.08em}.soft{gap:3px;padding:8px;font-size:12px;min-height:36px}.top-actions{gap:2px}.top-actions .icon-button{width:32px}.body{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}.sidebar{display:grid;grid-template-columns:minmax(0,1fr) auto;padding:10px 14px;gap:4px;max-height:145px}.side-heading{display:none}.categories{display:flex;gap:5px;max-height:none;min-height:44px;overflow-x:auto;scrollbar-width:none}.category{width:auto;min-width:100px;padding:8px 10px;margin:0;font-size:12px}.category.active{box-shadow:inset 0 -2px #c7ae7b}.category-name{max-width:90px}.category-count{margin-left:1px}.category>span:first-child{display:none}.add-category{margin:0;padding:10px 3px;font-size:11px;white-space:nowrap}.folder-box{grid-column:1/-1;display:flex;align-items:center;gap:10px;padding:8px 0 0;margin:0;border-top-color:#ffffff14}.folder-icon,.folder-status,.change-folder{display:none}.folder-name{flex:1;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.connect{width:auto;padding:5px 11px;min-height:32px;margin:0;font-size:11px}.list-heading{padding:18px 20px 12px}.search{margin:0 20px 14px}.search input{font-size:13px}.items{padding-inline:10px}.item{padding:16px 14px;margin-bottom:5px}.item h3{font-size:15px}.item-source,.excerpt{font-size:12px}.has-selection .body{grid-template-rows:minmax(0,1fr)}.reader-heading{padding:12px 20px 18px}.reader-title{font-size:24px}.reader-date{font-size:11px}.reader-origin{font-size:12px}.viewbar{padding-inline:20px}.viewbar [role=tab]{font-size:13px}.content pre{font-size:13px}.original-view,.source-view{padding:22px 20px}.source-view dl{grid-template-columns:88px minmax(0,1fr)}.source-view dt,.source-view dd{font-size:12px}.page-tools{padding-inline:20px}.statusbar{font-size:10px;min-height:33px;padding:7px 14px;align-items:flex-start}.connection-dot{margin-top:5px}.issue-count{display:none}.sheet-veil,.number-veil{padding:14px}.sheet,.number-sheet{padding:23px 20px 20px;border-radius:14px}.sheet h2{font-size:22px}.sheet-intro{font-size:11px}.sheet>header{gap:9px}.sheet-symbol{width:34px;height:40px}.sheet-folder{align-items:flex-start}.sheet-folder button{font-size:11px}.reader-empty{padding:25px}.reader-empty h2{font-size:21px}.reader-empty p{font-size:12px}.launcher{right:16px;bottom:85px}}\n@media(max-height:550px){.surface{height:98dvh}.veil{padding:6px}.topbar{padding-block:10px}.brand p{display:none}.sidebar{padding-top:16px}.folder-box{padding-top:12px}.folder-icon,.folder-status{display:none}.reader-heading{padding-top:9px;padding-bottom:11px}.reader-tools{margin-bottom:5px}.reader-date{margin-top:2px}.reader-title{-webkit-line-clamp:2;font-size:20px}.sheet-veil,.number-veil{padding:9px}.sheet{padding:18px 22px}.sheet>header{margin-bottom:12px}.draft-summary{margin-bottom:12px}.field{margin-bottom:11px}.sheet>footer{padding-top:14px}}\n@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}\n\n.sheet{padding-bottom:0}.sheet>footer{position:sticky;bottom:0;z-index:1;padding:16px 0 20px;margin-top:12px;background:var(--white);border-top:1px solid var(--line)}.selection-fields{margin:18px 0;padding:16px;background:#f1f3e9;border:1px solid #dce2cf;border-radius:10px;min-width:0}.selection-heading{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}.selection-heading h3{margin:0;font-size:13px;color:#476041}.selection-heading span,.selection-help{font-size:11px;color:#76806b}.selection-inputs{display:grid;grid-template-columns:1fr 1fr;gap:12px}.selection-inputs .field{margin:12px 0 0}.selection-help{line-height:1.7;margin:10px 0}.selection-status{font-size:12px;color:#5a704b;margin:10px 0}.selection-status.invalid{color:#a34b3e}.selection-preview{max-height:125px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#fffef7;border:1px solid #e0e3d5;border-radius:6px;padding:12px;margin:0;font:12px/1.75 ui-monospace,Consolas,monospace;color:#56634d;min-width:0}.selection-inputs input{font-family:ui-monospace,Consolas,monospace}.selection-fields[hidden]{display:none}@media(max-width:560px){.selection-inputs{grid-template-columns:1fr;gap:0}.selection-fields{padding:12px}.selection-preview{max-height:100px}}\n\n.content-editor{width:min(100%,850px)}.editor-fields{min-width:0}.editor-help{font-size:12px;line-height:1.9;color:#7c856e;margin:0 0 14px;padding:12px 14px;background:#f1f3e9;border:1px solid #e0e5d5;border-radius:8px}.field textarea{width:100%;min-width:0;min-height:260px;height:38dvh;resize:vertical;padding:15px;border:1px solid #ccd7c0;border-radius:8px;background:#fffefa;color:#3b5437;font:13px/1.85 ui-monospace,Consolas,\"Microsoft YaHei\",monospace;tab-size:2;outline-offset:2px;white-space:pre-wrap;overflow-wrap:anywhere}.editor-state{font-size:12px;color:#7a876e;margin:0 0 12px}.cleanup-note{display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:11px;color:#9a6b36;margin-top:10px}.reader-title{cursor:text}.reader-secondary{flex-wrap:wrap;justify-content:flex-end}.editor-fields[hidden],.cleanup-note[hidden]{display:none}@media(max-width:480px){.field textarea{min-height:220px;font-size:12px;height:34dvh}.content-editor .draft-summary{margin-bottom:15px}.editor-help{font-size:11px}.reader-secondary{gap:9px}.reader-tools{gap:8px;flex-wrap:wrap}}\n\n.expanded .reader-heading,.expanded .viewbar,.expanded .page-tools,.expanded .page-notes{display:none}.restore-reader{position:absolute;top:12px;right:12px;z-index:2;display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:34px;padding:7px 12px;border:1px solid #ced9c5;border-radius:9px;background:#fffef7ed;color:var(--green-dark);font-size:12px;box-shadow:0 3px 15px #1c38221a}.restore-reader[hidden]{display:none}.restore-reader svg{width:15px;height:15px}.restore-reader:hover{background:#fffef7;box-shadow:0 4px 17px #1c38222b}.expanded .content{min-height:0;flex:1}.expanded .original-view,.expanded .source-view{padding:24px 30px}@media(max-width:480px){.restore-reader{top:10px;right:10px}.expanded .original-view,.expanded .source-view{padding:20px}}\n\n.file-hint{font-size:11px;font-weight:400;line-height:1.7;color:#879078;overflow-wrap:anywhere}\n\n.reader-title-row{display:flex;align-items:baseline;gap:8px 16px;flex-wrap:wrap}.reader-title-row .reader-title{flex:0 1 auto}.reader-title-row .reader-origin{font-size:11px;line-height:1.8;color:#879078;margin:0;flex:1 1 220px}.danger-button{color:#a05d51}.danger-button:hover{color:#973f34}.reader-secondary{gap:9px}\n\n.search-content-button{flex:0 0 auto;font-size:11px;white-space:nowrap;padding:3px 1px}.search-status{font-size:11px;line-height:1.7;color:var(--muted);padding:0 18px 12px;overflow-wrap:anywhere}.search:has(+.search-status:not([hidden])){margin-bottom:8px}\n.directory-cancel{flex:0 0 auto;white-space:nowrap;font-size:inherit}\n");
 export { onActivate, onEnable, onDisable, onDelete };

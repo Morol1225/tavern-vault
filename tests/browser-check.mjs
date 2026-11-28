@@ -25,6 +25,7 @@ const url = await new Promise((resolve, reject) => {
 });
 const bodyReads = reads => Object.entries(reads).filter(([name]) => name.endsWith('.txt')).reduce((total, [, count]) => total + count, 0);
 const lazyLoading = {};
+const folderConnection = {};
 const passed = name => { results.push({ name, result: 'passed' }); console.log(`PASS ${name}`); };
 try {
   browser = await chromium.launch({ headless: true });
@@ -349,7 +350,7 @@ try {
   const beforeRename = await page.evaluate(() => window.previewVaultFiles());
   await page.getByRole('button', { name: '整理', exact: true }).click();
   await form.locator('.title-input').fill('归途/续章');
-  assert.equal(await form.locator('.file-hint').textContent(), '本地原文：items/剧情片段/归途_续章.txt');
+  assert.equal(await form.locator('.file-hint').textContent(), '预计保存到 items/剧情片段/归途_续章.txt');
   await form.getByRole('button', { name: '取消', exact: true }).click();
   assert.deepEqual(await page.evaluate(() => window.previewVaultFiles()), beforeRename);
   await page.getByRole('button', { name: '整理', exact: true }).click();
@@ -373,7 +374,7 @@ try {
   const beforeCategory = await page.evaluate(() => window.previewVaultFiles());
   await page.getByRole('button', { name: '整理', exact: true }).click();
   await form.locator('.category-select').selectOption({ label: 'HTML 页面' });
-  assert.equal(await form.locator('.file-hint').textContent(), '本地原文：items/HTML 页面/归途_续章.txt');
+  assert.equal(await form.locator('.file-hint').textContent(), '预计保存到 items/HTML 页面/归途_续章.txt');
   await form.getByRole('button', { name: '取消', exact: true }).click();
   assert.deepEqual(await page.evaluate(() => window.previewVaultFiles()), beforeCategory);
   await page.getByRole('button', { name: '整理', exact: true }).click();
@@ -496,6 +497,97 @@ try {
   }
   assert(dimensions.every(item => item.scroll <= item.client + 1));
   passed('390px 和 320px 窄窗无管理界面横向溢出，可阅读 HTML、返回列表、按 Escape 关闭弹层');
+  const reconnect = await context.newPage();
+  reconnect.on('pageerror', error => errors.push(error.message));
+  await reconnect.goto(url);
+  await reconnect.getByRole('button', { name: '打开储藏库', exact: true }).click();
+  await reconnect.evaluate(async () => {
+    const { VaultStorage } = await import('/src/storage.js');
+    const directory = await window.showDirectoryPicker();
+    const storage = new VaultStorage({});
+    await storage.attach(directory);
+    await storage.save({ original: '这是原收藏文件夹里的测试正文。',
+      source: { chatId: '合成聊天', characterName: '旅人', messageId: 1 } }, { title: '已保存的记录' });
+    const folder = await (await directory.getDirectoryHandle('items')).getDirectoryHandle('未分类');
+    window.previewCategoryScans = 0;
+    folder.values = () => {
+      window.previewCategoryScans++;
+      throw new Error('分类枚举模拟不可用');
+    };
+    window.previewResetReads();
+    window.indexedDB.open = () => ({}); // Simulate an IndexedDB request that never replies.
+  });
+  const reconnectPick = reconnect.locator('#tavern-vault-root .folder-box [data-action="connect"]');
+  await reconnectPick.click();
+  await reconnect.getByRole('heading', { name: '已保存的记录', exact: true }).waitFor({ timeout: 3000 });
+  assert.equal(await reconnect.evaluate(() => window.previewCategoryScans), 0);
+  assert.deepEqual(await reconnect.evaluate(() => window.previewReadCounts()), { '/tavern-vault.json': 1 });
+  const reconnectClose = reconnect.getByRole('button', { name: '关闭储藏库', exact: true });
+  assert.equal(await reconnectClose.isEnabled(), true);
+  await reconnect.getByRole('heading', { name: '已保存的记录', exact: true }).click();
+  await reconnect.getByRole('tab', { name: '原文', exact: true }).click();
+  assert.match(await reconnect.locator('#tavern-vault-root .content pre').textContent(), /原收藏文件夹/);
+  await reconnect.getByText('已连接。浏览器未能记住目录，下次请重新选择。', { exact: true }).waitFor({ timeout: 6500 });
+  await reconnectClose.click();
+  await reconnect.close();
+  folderConnection.opensWhileMemoryStalled = true;
+  folderConnection.skipsCategoryScan = true;
+  passed('连接现有目录只读一次根索引，分类扫描不可用、目录记忆超时时仍可阅读和关闭');
+
+  const retry = await context.newPage();
+  retry.on('pageerror', error => errors.push(error.message));
+  await retry.goto(url);
+  await retry.getByRole('button', { name: '打开储藏库', exact: true }).click();
+  await retry.evaluate(async () => {
+    const { MemoryDirectory } = await import('/tests/memory-fs.mjs');
+    const { VaultStorage } = await import('/src/storage.js');
+    const slow = new MemoryDirectory('等待读取的收藏夹');
+    const next = new MemoryDirectory('原来的收藏夹');
+    for (const [directory, title] of [[slow, '已取消的旧选择'], [next, '重新连接的记录']]) {
+      const storage = new VaultStorage({});
+      await storage.attach(directory);
+      await storage.save({ original: '合成正文', source: { chatId: '合成聊天', characterName: '旅人', messageId: 2 } }, { title });
+    }
+    const getFileHandle = slow.getFileHandle.bind(slow);
+    slow.getFileHandle = async (...args) => {
+      await new Promise(resolve => { window.previewReleaseSlowFolder = resolve; });
+      const handle = await getFileHandle(...args);
+      window.previewSlowFolderReturned = true;
+      return handle;
+    };
+    let picks = 0;
+    window.showDirectoryPicker = async () => picks++ === 0 ? slow : next;
+    window.previewRevokeRememberedPermission = async () => {
+      const { DirectoryMemory } = await import('/src/storage.js');
+      if (await new DirectoryMemory(window).get() !== next) return false;
+      next.state.permission = 'prompt';
+      next.requestPermission = async () => { next.state.permission = 'granted'; return 'granted'; };
+      return true;
+    };
+  });
+  const retryPick = retry.locator('#tavern-vault-root .folder-box [data-action="connect"]');
+  await retryPick.click();
+  await retry.waitForFunction(() => window.previewReleaseSlowFolder);
+  assert.equal(await retry.getByRole('button', { name: '关闭储藏库', exact: true }).isEnabled(), true);
+  await retry.getByRole('button', { name: '取消读取', exact: true }).click();
+  await retryPick.click();
+  await retry.getByRole('heading', { name: '重新连接的记录', exact: true }).waitFor();
+  await retry.evaluate(() => window.previewReleaseSlowFolder());
+  await retry.waitForFunction(() => window.previewSlowFolderReturned);
+  assert.equal(await retry.getByRole('heading', { name: '已取消的旧选择', exact: true }).count(), 0);
+  folderConnection.cancelAndRetry = true;
+  passed('根索引正在等待时可取消并选择另一目录，迟到的读取没有切回已取消的目录');
+  await retry.waitForFunction(() => window.previewRevokeRememberedPermission());
+  await retry.getByRole('button', { name: '关闭储藏库', exact: true }).click();
+  await retry.getByRole('button', { name: '重载扩展', exact: true }).click();
+  await retry.getByRole('button', { name: '打开储藏库', exact: true }).click();
+  await retry.getByText('已记住收藏文件夹。点击“重新授权”即可继续读取。', { exact: true }).waitFor();
+  assert.equal(await retryPick.textContent(), '重新授权');
+  await retryPick.click();
+  await retry.getByRole('heading', { name: '重新连接的记录', exact: true }).waitFor();
+  await retry.close();
+  folderConnection.rememberedFolderReauthorization = true;
+  passed('已记住的目录失去授权后可从同一入口重新授权，恢复已有收藏');
   assert.deepEqual(errors, []);
   passed('上述测试无未处理页面脚本异常');
   const nativePage = await context.newPage();
@@ -565,9 +657,9 @@ try {
   await nativePage.close();
   passed('浏览器原生文件系统实际写入、重读与 IndexedDB 目录句柄恢复（不是外部文件夹授权）');
   const build = JSON.parse(await fs.readFile(path.join(root, 'dist/build-manifest.json'), 'utf8'));
-  const evidence = { date: new Date().toISOString(), kind: 'synthetic-browser', productVersion: '0.7.0', browser: browser.version(),
+  const evidence = { date: new Date().toISOString(), kind: 'synthetic-browser', productVersion: build.version, browser: browser.version(),
     realSillyTavern: false, fileSystem: 'in-memory FileSystemDirectoryHandle adapter', build,
-    results, errors, dimensions, settingsLayout, expandedReading, nativeFs, lazyLoading, screenshots: {} };
+    results, errors, dimensions, settingsLayout, expandedReading, nativeFs, lazyLoading, folderConnection, screenshots: {} };
   for (const name of await fs.readdir(evidenceRoot)) if (name.endsWith('.png')) {
     evidence.screenshots[name] = crypto.createHash('sha256').update(await fs.readFile(path.join(evidenceRoot, name))).digest('hex');
   }

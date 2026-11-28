@@ -1,27 +1,27 @@
 {
-  "date": "2026-11-14T05:38:41.790Z",
+  "date": "2026-11-28T11:59:07.863Z",
   "kind": "synthetic-browser",
-  "productVersion": "0.7.0",
+  "productVersion": "0.7.1",
   "browser": "151.0.7922.34",
   "realSillyTavern": false,
   "fileSystem": "in-memory FileSystemDirectoryHandle adapter",
   "build": {
-    "version": "0.7.0",
+    "version": "0.7.1",
     "deliveryMode": "extension",
     "kind": "sillytavern-ui-extension",
     "sources": {
-      "src/core.js": "19f9695f464e236e519cc1181e95b3f1fc7fe378d7d38e268b3d501bcff59293",
-      "src/storage.js": "350c15854728d74926cd8ab435d4764bd378f402861844abf2de4106352eeff5",
+      "src/core.js": "35831c227b359eddbe9964aa2a0df97f9d47359ade43416bc771a0753a10c38d",
+      "src/storage.js": "714de46033140b13acc7ccc9b10c03849c483742f99377d3b3f0726586af3a09",
       "src/capture.js": "97287c03e57d29f76e4e2a4c2b007b6e0ff5411678339617b5e3cbbf9167aebc",
       "src/selection.js": "e088b909b5c6a91f66969cbc972ab1ac6599ffef352f1dec68129d13951a1299",
       "src/host.js": "f2d74dc1752968210fd83a548f1d0b2950621412757a30465271e9172db29e71",
-      "src/ui.js": "14090d3f1e14a6c3af7e7e7f203cda014e79cbb65631e0e973b353ac07c9058f",
+      "src/ui.js": "2fede8e350a15fe63c802196b2cad3c3d30b8d429396734338d1231cd56a3d3c",
       "src/entry.js": "14699ec46e49cd2bd34c7660156da1890226edab5c0b9d386127ed3395186801",
-      "src/ui.css": "2db7f3b0c07f6ccc619a95b1cd79d99b3fc73ba5eeea7b758d6d877309ad2e45"
+      "src/ui.css": "acf2ccc728aba85cfde8701ff9829ff6213e39fa5c2eab647b2742a1d5902a21"
     },
     "artifacts": {
-      "index.js": "e08ca99215b02c51355c61f12140cee048c9ba8ba9e75c7c7acf5e9155e07f8a",
-      "manifest.json": "862f81b152af431e855242a97beb6659b13251c7ea8b3958a930b83b5c7bce5d"
+      "index.js": "6d78c87f75aede2b57ac455a56957dfc1c92cfbba9c44022c0216f31e625330d",
+      "manifest.json": "051bb0dacd7e5d5913b46536a28d16e68d1639e9daa2424eded075b72f08b442"
     }
   },
   "results": [
@@ -127,6 +127,18 @@
     },
     {
       "name": "390px 和 320px 窄窗无管理界面横向溢出，可阅读 HTML、返回列表、按 Escape 关闭弹层",
+      "result": "passed"
+    },
+    {
+      "name": "连接现有目录只读一次根索引，分类扫描不可用、目录记忆超时时仍可阅读和关闭",
+      "result": "passed"
+    },
+    {
+      "name": "根索引正在等待时可取消并选择另一目录，迟到的读取没有切回已取消的目录",
+      "result": "passed"
+    },
+    {
+      "name": "已记住的目录失去授权后可从同一入口重新授权，恢复已有收藏",
       "result": "passed"
     },
     {
@@ -244,15 +256,21 @@
     "explicitFullTextReads": 3,
     "cancelledSearchReads": 1
   },
+  "folderConnection": {
+    "opensWhileMemoryStalled": true,
+    "skipsCategoryScan": true,
+    "cancelAndRetry": true,
+    "rememberedFolderReauthorization": true
+  },
   "screenshots": {
-    "collector-desktop.png": "e921c0f40094ca4688de99cc2cd76e6e158f483f3e5f6ec6821a8fde877fdc16",
+    "collector-desktop.png": "b2002a4cee8c84e722dda98c8ffe23cc7331ce07ed8ea5e551bea2981e564e82",
     "editor-320.png": "bbfa7dee15d5c45df9dd046e3f715ba4b88cfe93020b07ba685bd7db52451aae",
     "editor-desktop.png": "f314deb30588c917ff1ced2f14a868051eea617cb53b428a4b300e32a0edbd78",
-    "library-320.png": "e557b301cab13beb9cef504211d4536cfaff404a777af39c11f2cf8a3e53e1e8",
-    "library-390.png": "250ab7d90f505e9ae53cc33f73a4a39e820eacc8f9465a75f5436f5efba5606f",
-    "library-desktop.png": "67514c7f6b519ffb98d5fd951222447162ea22a418b845aa97fd2749d68a3992",
+    "library-320.png": "190dd933ae87af9de7c0f6e043df3bf36ca6df14063ea12620215341d8002823",
+    "library-390.png": "363c9cd375ff199fb3b4defcaef9fd527488a0667c1b302cec3ad7a1233ba623",
+    "library-desktop.png": "83beb2b90327a8a1fbb52ea94764966dd9c02675bb9567abaf35e28ae1e6d9e0",
     "library-expanded-320.png": "d7ef70e0bc9a99a8c30a5b981ba4c07cf0d56aceebabe9ab81b8376b148dc993",
-    "library-expanded.png": "31933cb73ad06fb4eadef47d7d0791f8e989a47df6e543de533251856f319433",
-    "settings-entry.png": "5631ae261c883e9e4747c6dba6d7ddfc176a57d22a73aace7ff74b812af1a67b"
+    "library-expanded.png": "185d828b953d90c8a10bae62a74cacde66c3f55434850110eca7983068452aca",
+    "settings-entry.png": "05963566b596069225a0feb541472f2c1663c07cdfce48cd71787c78586e491a"
   }
 }

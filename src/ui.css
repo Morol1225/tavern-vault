@@ -21,3 +21,4 @@
 .reader-title-row{display:flex;align-items:baseline;gap:8px 16px;flex-wrap:wrap}.reader-title-row .reader-title{flex:0 1 auto}.reader-title-row .reader-origin{font-size:11px;line-height:1.8;color:#879078;margin:0;flex:1 1 220px}.danger-button{color:#a05d51}.danger-button:hover{color:#973f34}.reader-secondary{gap:9px}
 
 .search-content-button{flex:0 0 auto;font-size:11px;white-space:nowrap;padding:3px 1px}.search-status{font-size:11px;line-height:1.7;color:var(--muted);padding:0 18px 12px;overflow-wrap:anywhere}.search:has(+.search-status:not([hidden])){margin-bottom:8px}
+.directory-cancel{flex:0 0 auto;white-space:nowrap;font-size:inherit}

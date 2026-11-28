@@ -13,6 +13,7 @@ const ICON_PATHS = {
   arrow: '<path d="m10 5-7 7 7 7M3 12h18"/>',
   expand: '<path d="M9 3H3v6m12-6h6v6M3 15v6h6m12-6v6h-6"/>',
 };
+const listDateFormat = new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric' });
 
 function icon(name) {
   return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON_PATHS[name] || ICON_PATHS.bookmark}</svg>`;
@@ -67,7 +68,7 @@ const SHELL = `
         </div>
       </section>
     </div>
-    <footer class="statusbar"><span class="connection-dot"></span><span class="notice" role="status" aria-live="polite">请选择收藏文件夹。</span><span class="issue-count"></span></footer>
+    <footer class="statusbar"><span class="connection-dot"></span><span class="notice" role="status" aria-live="polite">请选择收藏文件夹。</span><button type="button" class="text-button directory-cancel" data-action="cancel-directory-load" hidden>取消读取</button><span class="issue-count"></span></footer>
     <div class="sheet-veil" hidden>
       <form class="sheet" role="dialog" aria-modal="true" aria-labelledby="tv-sheet-title">
         <header><span class="sheet-symbol">${icon('bookmark')}</span><div><h2 id="tv-sheet-title">收藏楼层</h2><p class="sheet-intro">保存此刻的内容，以后随时重读。</p></div><button type="button" data-action="cancel-form" class="icon-button" aria-label="关闭收藏栏">${icon('close')}</button></header>
@@ -85,7 +86,7 @@ const SHELL = `
           <p id="tv-selection-help" class="selection-help">先提取，再排除。提取标签本身不保存；多个同名片段一起保留。排除多个标签时，用逗号分隔。</p>
           <p class="selection-status" role="status" aria-live="polite"></p><pre class="selection-preview" tabindex="0" aria-label="待保存原文预览"></pre>
         </section>
-        <div class="sheet-folder"><span class="sheet-folder-name">保存前，请先选择收藏文件夹。</span><button type="button" data-action="connect" class="text-button">选择 / 授权文件夹</button></div>
+        <div class="sheet-folder"><span class="sheet-folder-name" aria-live="polite">保存前，请先选择收藏文件夹。</span><button type="button" data-action="connect" class="text-button">选择 / 授权文件夹</button><button type="button" class="text-button directory-cancel" data-action="cancel-directory-load" hidden>取消读取</button></div>
         <p class="form-error" role="alert" hidden></p>
         <footer><button type="button" data-action="cancel-form" class="secondary">取消</button><button type="submit" class="primary submit-button">保存到文件夹</button></footer>
       </form>
@@ -111,6 +112,9 @@ export class VaultUI {
     this.pendingDirectory = null;
     this.alive = true;
     this.connectionEpoch = 0;
+    this.directoryLoad = null;
+    this.directoryMemoryWrite = Promise.resolve();
+    this.directoryMemoryWarning = false;
     this.node = host.document.createElement('div');
     this.node.id = 'tavern-vault-root';
     this.node.dataset.version = VERSION;
@@ -194,19 +198,30 @@ export class VaultUI {
 
   async restore() {
     const epoch = this.connectionEpoch;
+    const stillRestoring = () => this.alive && epoch === this.connectionEpoch;
     try {
       const directory = await this.memory.get();
-      if (!directory || !this.alive || epoch !== this.connectionEpoch) return;
+      if (!directory || !stillRestoring()) return;
       this.pendingDirectory = directory;
-      if (await directory.queryPermission({ mode: 'readwrite' }) === 'granted') {
-        await this.withBusy(async () => {
-          await this.storage.attach(directory, false);
+      const permission = await directory.queryPermission({ mode: 'readwrite' });
+      if (!stillRestoring()) return;
+      if (permission === 'granted') {
+        await this.withDirectoryLoad('正在读取上次的收藏文件夹…', async ({ controller }) => {
+          await this.storage.attach(directory, false, { signal: controller.signal });
+          controller.signal.throwIfAborted();
           this.pendingDirectory = null;
           this.notice('已从电脑文件夹读取收藏。');
         });
-      } else this.notice('已记住收藏文件夹。点击“重新授权”即可继续读取。');
-      this.render();
-    } catch { this.notice('可以重新选择收藏文件夹；磁盘上的收藏不受影响。'); }
+      } else {
+        this.notice('已记住收藏文件夹。点击“重新授权”即可继续读取。');
+        this.renderConnection();
+      }
+    } catch {
+      if (stillRestoring()) {
+        this.notice('浏览器暂时无法恢复上次的目录。请重新选择原收藏文件夹。', true);
+        this.renderConnection();
+      }
+    }
   }
 
   open(opener) {
@@ -217,7 +232,8 @@ export class VaultUI {
   }
 
   close() {
-    if (this.busy) return;
+    if (this.busy || this.directoryLoad?.initializing) return;
+    this.cancelDirectoryLoad();
     this.setExpanded(false, false);
     this.$('.veil').hidden = true;
     this.cancelContentSearch(); this.query = ''; this.$('.search input').value = '';
@@ -232,32 +248,87 @@ export class VaultUI {
   }
 
   async chooseDirectory(forcePicker = false) {
-    if (this.busy) return;
-    this.connectionEpoch++;
     const directory = this.pendingDirectory || this.storage.directory;
-    let selection;
-    try {
+    await this.withDirectoryLoad('请在浏览器中选择文件夹或完成授权…', async load => {
+      const { signal } = load.controller;
+      let chosen;
+      const reauthorize = !forcePicker && Boolean(directory);
       // Invoke the permission prompt/picker directly in the original click task.
-      if (!forcePicker && directory) {
-        selection = directory.requestPermission({ mode: 'readwrite' }).then(state => {
-          assert(state === 'granted', '文件夹授权未通过，收藏草稿仍保留。');
-          return directory;
-        });
+      if (reauthorize) {
+        const state = await directory.requestPermission({ mode: 'readwrite' });
+        signal.throwIfAborted();
+        assert(state === 'granted', '文件夹授权未通过，可以重试。');
+        chosen = directory;
       } else {
         assert(this.host.window.isSecureContext && typeof this.host.window.showDirectoryPicker === 'function',
           '当前环境不支持文件夹直读写。请用电脑 Chrome/Edge，并通过 localhost 或 HTTPS 打开酒馆。');
-        selection = this.host.window.showDirectoryPicker({ id: 'tavern-vault', mode: 'readwrite' });
+        chosen = await this.host.window.showDirectoryPicker({ id: 'tavern-vault', mode: 'readwrite' });
       }
-    } catch (error) { this.showError(error); return; }
-    await this.withBusy(async () => {
-      const chosen = await selection;
-      await this.storage.attach(chosen, true);
+      signal.throwIfAborted();
+      this.setDirectoryMessage('正在读取收藏索引…');
+      await this.storage.attach(chosen, !reauthorize, { signal, onInitialize: () => {
+        load.initializing = true;
+        this.setDirectoryMessage('正在创建收藏库…');
+        this.updateDisabled();
+      } });
+      signal.throwIfAborted();
       this.pendingDirectory = null;
+      this.directoryMemoryWarning = false;
+      this.readerKey = '';
       this.$('.form-error').hidden = true;
-      try { await this.memory.set(chosen); }
-      catch { this.notice('文件夹已连接；浏览器未能记住入口，下次请重新选择同一文件夹。'); this.render(); return; }
       this.notice(`已连接“${chosen.name}”，收藏直接保存在这个电脑文件夹。`);
+      this.rememberDirectory(chosen);
     });
+  }
+
+  rememberDirectory(directory) {
+    const active = () => this.alive && this.storage.directory === directory;
+    this.directoryMemoryWrite = this.directoryMemoryWrite.then(async () => {
+      if (!active()) return;
+      let failed = false;
+      try { await this.memory.set(directory); }
+      catch { failed = true; }
+      if (active()) {
+        this.directoryMemoryWarning = failed;
+        this.renderConnection();
+      }
+    });
+  }
+
+  setDirectoryMessage(message) {
+    this.directoryLoad.message = message;
+    this.notice(message);
+    this.renderConnection();
+  }
+
+  async withDirectoryLoad(message, action) {
+    if (this.busy || this.directoryLoad) return;
+    this.connectionEpoch++;
+    this.cancelContentSearch();
+    const load = { controller: new AbortController(), initializing: false, message: '' };
+    this.directoryLoad = load;
+    this.setDirectoryMessage(message);
+    this.updateDisabled();
+    try { await action(load); }
+    catch (error) {
+      if (this.alive && this.directoryLoad === load) this.showError(error);
+    } finally {
+      if (this.alive && this.directoryLoad === load) {
+        this.directoryLoad = null;
+        this.render();
+      }
+    }
+  }
+
+  cancelDirectoryLoad() {
+    const load = this.directoryLoad;
+    if (!load || load.initializing) return;
+    this.directoryLoad = null;
+    load.controller.abort();
+    this.notice('已取消读取文件夹。可以重新选择或授权。');
+    this.renderConnection();
+    this.updateDisabled();
+    if (this.visible) this.focusScope().querySelector('[data-action="connect"]:not([hidden]), [data-action="close"]')?.focus();
   }
 
   showError(error) {
@@ -268,7 +339,7 @@ export class VaultUI {
   }
 
   async withBusy(action) {
-    if (this.busy) return;
+    if (this.busy || this.directoryLoad) return;
     this.cancelContentSearch();
     this.busy = true;
     this.$('.surface').setAttribute('aria-busy', 'true');
@@ -283,9 +354,21 @@ export class VaultUI {
   }
 
   updateDisabled() {
-    this.root.querySelectorAll('button').forEach(button => { button.disabled = this.busy; });
-    this.$('.body-input').disabled = this.busy || this.mode !== 'content';
-    this.$('.submit-button').textContent = this.busy ? '正在处理…' : (this.mode === 'content' ? '确认保存到本地' : this.mode === 'category' ? '新建分类' : this.mode === 'edit' ? '保存整理' : '保存到文件夹');
+    const locked = this.busy || Boolean(this.directoryLoad);
+    this.root.querySelectorAll('button').forEach(button => {
+      const action = button.dataset.action;
+      if (action === 'cancel-directory-load') {
+        button.hidden = !this.directoryLoad || this.directoryLoad.initializing;
+        return;
+      }
+      if (['open', 'close'].includes(action)) {
+        button.disabled = this.busy || Boolean(this.directoryLoad?.initializing);
+        return;
+      }
+      button.disabled = locked;
+    });
+    this.$('.body-input').disabled = locked || this.mode !== 'content';
+    this.$('.submit-button').textContent = locked ? '正在处理…' : (this.mode === 'content' ? '确认保存到本地' : this.mode === 'category' ? '新建分类' : this.mode === 'edit' ? '保存整理' : '保存到文件夹');
   }
 
   async onClick(event) {
@@ -325,9 +408,11 @@ export class VaultUI {
     if (action === 'close') this.close();
     if (action === 'connect') this.chooseDirectory(false);
     if (action === 'choose') this.chooseDirectory(true);
+    if (action === 'cancel-directory-load') this.cancelDirectoryLoad();
     if (action === 'refresh') {
-      this.withBusy(async () => {
-        await this.storage.load();
+      this.withDirectoryLoad('正在重新读取收藏索引…', async ({ controller }) => {
+        await this.storage.load({ signal: controller.signal });
+        controller.signal.throwIfAborted();
         this.readerKey = '';
         this.notice('已重新读取文件夹。');
       });
@@ -414,7 +499,8 @@ export class VaultUI {
     }
     if (event.key === 'Escape') {
       event.preventDefault(); event.stopPropagation();
-      if (this.busy) return;
+      if (this.busy || this.directoryLoad?.initializing) return;
+      if (this.directoryLoad) { this.cancelDirectoryLoad(); return; }
       if (!this.$('.sheet-veil').hidden) this.hideForm();
       else if (!this.$('.number-veil').hidden) this.$('.number-veil').hidden = true;
       else if (this.$('.surface').classList.contains('expanded')) this.setExpanded(false);
@@ -444,11 +530,11 @@ export class VaultUI {
   openContentEditor() { return this.openSavedForm('content'); }
 
   async openSavedForm(mode) {
-    if (this.busy || !this.visible || !this.selected || !this.$('.sheet-veil').hidden || !this.$('.number-veil').hidden) return;
+    if (this.busy || this.directoryLoad || !this.visible || !this.selected || !this.$('.sheet-veil').hidden || !this.$('.number-veil').hidden) return;
     const id = this.selectedId; const root = this.storage.directory; const epoch = ++this.formEpoch;
     try {
       const entry = await this.storage.openEntry(id);
-      if (!this.alive || !this.visible || epoch !== this.formEpoch || id !== this.selectedId || this.storage.directory !== root || this.busy) return;
+      if (!this.alive || !this.visible || epoch !== this.formEpoch || id !== this.selectedId || this.storage.directory !== root || this.busy || this.directoryLoad) return;
       this.showForm(mode, entry);
     } catch (error) { if (epoch === this.formEpoch && error.name !== 'AbortError') this.showError(error); }
   }
@@ -586,11 +672,11 @@ export class VaultUI {
     const path = this.storage.previewPath(title, { entryId: this.mode === 'edit' ? this.draft.id : null,
       categoryId: this.$('.category-select').value,
       newCategory: this.$('.new-category-field').hidden ? '' : this.$('.new-category-input').value });
-    this.text('.file-hint', `本地原文：items/${path}`);
+    this.text('.file-hint', `预计保存到 items/${path}`);
   }
 
   async submitForm() {
-    if (this.busy) return;
+    if (this.busy || this.directoryLoad) return;
     if (this.mode === 'new') {
       this.updateSelection();
       if (this.selectionError) { this.showError(this.selectionError); return; }
@@ -646,14 +732,17 @@ export class VaultUI {
     const directory = this.storage.directory || this.pendingDirectory;
     const connected = this.storage.connected;
     this.text('.folder-name', directory?.name || '还没有连接文件夹');
-    this.text('.folder-status', connected ? '直接保存到此电脑文件夹。' : directory ? '重新授权后继续读取原有收藏。' : '收藏会保存在你选择的电脑文件夹里。');
+    this.text('.folder-status', this.directoryLoad?.message || (connected
+      ? this.directoryMemoryWarning ? '已连接。浏览器未能记住目录，下次请重新选择。' : '直接保存到此电脑文件夹。'
+      : directory ? '重新授权后继续读取原有收藏。' : '收藏会保存在你选择的电脑文件夹里。'));
     this.text('.connect', directory ? '重新授权' : '选择收藏文件夹');
     this.$('.change-folder').hidden = !directory;
     this.$('[data-action="migrate"]').hidden = !connected || !this.storage.legacyCount;
     this.$('[data-action="retry-deletions"]').hidden = !connected || !this.storage.pendingDeleteCount;
     this.$('.connection-dot').classList.toggle('connected', connected);
-    this.text('.sheet-folder-name', connected ? `保存位置：${directory.name}` : '保存前，请先选择收藏文件夹。');
-    this.$('.sheet-folder button').textContent = directory ? '重新授权' : '选择文件夹';
+    this.text('.sheet-folder-name', this.directoryLoad?.message || (connected ? `保存位置：${directory.name}` : '保存前，请先选择收藏文件夹。'));
+    this.text('.sheet-folder [data-action="connect"]', directory ? '重新授权' : '选择文件夹');
+    this.$('.sheet-folder [data-action="connect"]').hidden = Boolean(this.directoryLoad);
     this.$('.reader-empty .primary').hidden = connected;
     this.text('.issue-count', this.storage.issues.length ? `${this.storage.issues.length} 条损坏或未完成记录已略过` : '');
     this.$('.issue-count').title = this.storage.issues.map(item => `${item.id}: ${item.message}`).join('\n');
@@ -665,6 +754,8 @@ export class VaultUI {
     const nav = this.$('.categories');
     nav.replaceChildren();
     const categories = [{ id: '*', name: '全部收藏' }, ...(this.storage.meta?.categories || [{ id: UNFILED, name: '未分类' }])];
+    const counts = new Map([['*', this.storage.entries.length]]);
+    for (const entry of this.storage.entries) counts.set(entry.categoryId, (counts.get(entry.categoryId) || 0) + 1);
     if (!categories.some(category => category.id === this.category)) this.category = '*';
     for (const category of categories) {
       const button = this.host.document.createElement('button');
@@ -679,7 +770,7 @@ export class VaultUI {
       name.textContent = category.name;
       const count = this.host.document.createElement('span');
       count.className = 'category-count';
-      count.textContent = this.storage.entries.filter(entry => category.id === '*' || entry.categoryId === category.id).length;
+      count.textContent = counts.get(category.id) || 0;
       button.append(symbol, name, count);
       nav.append(button);
     }
@@ -701,7 +792,7 @@ export class VaultUI {
     }
     const list = this.$('.items');
     const scrollTop = list.scrollTop;
-    list.replaceChildren();
+    const rows = this.host.document.createDocumentFragment();
     if (!entries.length) {
       const empty = this.host.document.createElement('div');
       empty.className = 'list-empty';
@@ -710,8 +801,9 @@ export class VaultUI {
       const text = this.host.document.createElement('p');
       text.textContent = query ? '换个关键词试试。' : this.storage.connected ? '点击楼层旁的“收藏”，或上方的“收藏楼层”。' : '先选择收藏文件夹，也可以连接已有收藏库。';
       empty.append(title, text);
-      list.append(empty);
+      rows.append(empty);
     }
+    const categoryNames = new Map((this.storage.meta?.categories || []).map(category => [category.id, category.name]));
     for (const entry of entries) {
       const row = this.host.document.createElement('div');
       row.setAttribute('role', 'listitem');
@@ -723,15 +815,16 @@ export class VaultUI {
       const title = this.host.document.createElement('h3'); title.textContent = entry.title;
       const source = this.host.document.createElement('p'); source.className = 'item-source'; source.textContent = sourceLabel(entry.source);
       const excerpt = this.host.document.createElement('p'); excerpt.className = 'excerpt';
-      const categoryName = this.storage.meta?.categories.find(value => value.id === entry.categoryId)?.name || '分类已缺失';
+      const categoryName = categoryNames.get(entry.categoryId) || '分类已缺失';
       excerpt.textContent = `${categoryName} · ${entry.content.pages.length ? `${entry.content.pages.length} 个 HTML 页面` : '文字收藏'}`;
       const footer = this.host.document.createElement('div'); footer.className = 'item-footer';
       const type = this.host.document.createElement('span'); type.className = entry.content.pages.length ? 'type-tag html-tag' : 'type-tag';
       type.textContent = entry.content.pages.length ? 'HTML 页面' : '文字';
       const date = this.host.document.createElement('time'); date.dateTime = entry.savedAt;
-      date.textContent = new Date(entry.savedAt).toLocaleDateString('zh-CN', { month: 'short', day: 'numeric' });
-      footer.append(type, date); button.append(title, source, excerpt, footer); row.append(button); list.append(row);
+      date.textContent = listDateFormat.format(new Date(entry.savedAt));
+      footer.append(type, date); button.append(title, source, excerpt, footer); row.append(button); rows.append(row);
     }
+    list.replaceChildren(rows);
     list.scrollTop = scrollTop;
     this.renderReader();
   }
@@ -796,6 +889,7 @@ export class VaultUI {
 
   destroy() {
     this.alive = false;
+    this.directoryLoad?.controller.abort();
     this.cancelContentSearch(); this.storage.releaseEntry();
     this.readerToken++;
     this.host.document.removeEventListener('focusin', this.focusGuard, true);
